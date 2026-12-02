@@ -1,0 +1,30 @@
+{
+  "project_info": {
+    "project_number": "420860129189",
+    "firebase_url": "https://flosync0-default-rtdb.asia-southeast1.firebasedatabase.app",
+    "project_id": "flosync0",
+    "storage_bucket": "flosync0.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:420860129189:android:9b2608dbdd3448682a424c",
+        "android_client_info": {
+          "package_name": "com.flosync.smarthome"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyAgn89VEcpjGihy51c0n3YbkcsWAZqCCOg"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
