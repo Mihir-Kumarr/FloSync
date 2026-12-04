@@ -11,10 +11,6 @@ import com.google.firebase.database.ktx.getValue
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.filter
-import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.launchIn
-import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -35,10 +31,9 @@ class DashboardViewModel : ViewModel() {
     private var deviceListener: ValueEventListener? = null
     private var networkListener: ValueEventListener? = null
 
-    // Ping-Pong variables
     private var isWaitingForHubPong = false
-    private val PING_INTERVAL = 50000L
-    private val PONG_TIMEOUT = 10000L
+    private val pingIntervalMs = 30_000L
+    private val pongTimeoutMs = 8_000L
 
     init {
         fetchUserAndSetupListener()
@@ -47,15 +42,19 @@ class DashboardViewModel : ViewModel() {
     private fun fetchUserAndSetupListener() {
         viewModelScope.launch {
             val user = auth.currentUser ?: return@launch
-            val userSnapshot = database.getReference("Users").child(user.uid).get().await()
-            val userName = userSnapshot.child("fullName").getValue<String>() ?: "Unknown User"
-            val deviceSerialNumber = userSnapshot.child("deviceSerialNumber").getValue<String>()
+            try {
+                val userSnapshot = database.getReference("Users").child(user.uid).get().await()
+                val userName = userSnapshot.child("fullName").getValue<String>() ?: "User"
+                val deviceSerialNumber = userSnapshot.child("deviceSerialNumber").getValue<String>()
 
-            _uiState.update { it.copy(ownerName = userName) }
+                _uiState.update { it.copy(ownerName = userName) }
 
-            if (deviceSerialNumber != null) {
-                devicePath = "devices/$deviceSerialNumber"
-                setupRealtimeListener(devicePath!!)
+                if (!deviceSerialNumber.isNullOrBlank()) {
+                    devicePath = "devices/$deviceSerialNumber"
+                    setupRealtimeListener(devicePath!!)
+                }
+            } catch (_: Exception) {
+                _uiState.update { it.copy(hubStatus = "Offline") }
             }
         }
     }
@@ -68,37 +67,52 @@ class DashboardViewModel : ViewModel() {
             override fun onDataChange(snapshot: DataSnapshot) {
                 val motState = snapshot.child("motState").getValue<Boolean>() ?: false
                 val waterLevel = snapshot.child("waterLevel").getValue<Int>() ?: 0
-                val sonarSerial = snapshot.child("sonarSerialNumber").getValue<String>()
-                val lastRun = snapshot.child("lastRunDuration").getValue<Long>() ?: 0
+                val lastRun = snapshot.child("lastRunDuration").getValue<Long>() ?: 0L
                 val autoMode = snapshot.child("mode").getValue<String>() ?: "manual"
                 val hubSsid = snapshot.child("WiFi/ssid").getValue<String>() ?: "Not Connected"
-
-                // --- NEW: Fetch Tank Capacity ---
                 val capacity = snapshot.child("config/tankCapacity").getValue<Int>() ?: 1000
+                val dryRunEnabled = snapshot.child("config/dryRunEnabled").getValue<Boolean>() ?: true
 
-                // Ping-pong results
                 val hubConnection = snapshot.child("connectionTest").getValue<String>() ?: ""
-                val sonarConnection = snapshot.child("tankConnection").getValue<String>() ?: ""
+                val explicitSensorStatus = snapshot.child("sensorStatus").getValue<String>()
+                val legacySonarConn = snapshot.child("tankConnection").getValue<String>() ?: ""
+
+                val fault = snapshot.child("fault").getValue<Boolean>() ?: false
+                val faultReason = snapshot.child("faultReason").getValue<String>() ?: "NONE"
+                val dryRunState = snapshot.child("dryRunState").getValue<String>() ?: "IDLE"
+                val dryRunCooldownRemaining = snapshot.child("dryRunCooldownRemaining").getValue<Int>() ?: 0
 
                 if (hubConnection == "PONG") {
                     isWaitingForHubPong = false
                     _uiState.update { it.copy(hubStatus = "Online") }
                 }
 
+                val resolvedSensorStatus = when {
+                    !explicitSensorStatus.isNullOrBlank() -> explicitSensorStatus
+                    fault && faultReason.equals("SENSOR", ignoreCase = true) -> "Fault"
+                    legacySonarConn == "PONG" -> "Online"
+                    hubConnection == "PONG" -> "Online"
+                    else -> "Offline"
+                }
+
                 _uiState.update {
                     it.copy(
                         isMotorOn = motState,
                         waterLevel = waterLevel,
-                        // hubStatus handled by ping-pong logic below, but we can set it here too if PONG received
-                        sonarStatus = if (sonarConnection == "PONG") "Online" else "Offline",
-                        isSonarPaired = !sonarSerial.isNullOrBlank(),
+                        sensorStatus = resolvedSensorStatus,
                         lastRunDuration = lastRun,
-                        isAutoMode = autoMode == "auto",
+                        isAutoMode = autoMode.equals("auto", ignoreCase = true),
                         hubWifiSsid = hubSsid,
-                        tankCapacity = capacity // Update state
+                        tankCapacity = capacity,
+                        fault = fault,
+                        faultReason = faultReason,
+                        dryRunEnabled = dryRunEnabled,
+                        dryRunState = dryRunState,
+                        dryRunCooldownRemaining = dryRunCooldownRemaining
                     )
                 }
             }
+
             override fun onCancelled(error: DatabaseError) {
                 _uiState.update { it.copy(hubStatus = "Error") }
             }
@@ -109,6 +123,7 @@ class DashboardViewModel : ViewModel() {
                 val networks = snapshot.children.mapNotNull { it.getValue<String>() }
                 _uiState.update { it.copy(wifiNetworks = networks, isScanningWifi = false) }
             }
+
             override fun onCancelled(error: DatabaseError) {
                 _uiState.update { it.copy(isScanningWifi = false) }
             }
@@ -121,21 +136,19 @@ class DashboardViewModel : ViewModel() {
 
     private fun startConnectionChecker(path: String) {
         val connectionTestRef = database.getReference(path).child("connectionTest")
-        val tankConnectionRef = database.getReference(path).child("tankConnection")
 
         viewModelScope.launch {
-            while(isActive) {
+            while (isActive) {
                 connectionTestRef.setValue("PING")
-                tankConnectionRef.setValue("PING")
                 isWaitingForHubPong = true
 
-                delay(PONG_TIMEOUT)
+                delay(pongTimeoutMs)
 
                 if (isWaitingForHubPong) {
                     _uiState.update { it.copy(hubStatus = "Offline") }
                 }
 
-                delay(PING_INTERVAL - PONG_TIMEOUT)
+                delay(pingIntervalMs - pongTimeoutMs)
             }
         }
     }
@@ -144,6 +157,7 @@ class DashboardViewModel : ViewModel() {
         when (event) {
             is DashboardEvent.SetAutoMode -> setAutoMode(event.isEnabled)
             DashboardEvent.ToggleMotorState -> toggleMotorState()
+            DashboardEvent.ClearFault -> clearFault()
             DashboardEvent.ResetDevice -> resetDevice()
             DashboardEvent.ToggleWifiSheet -> _uiState.update { it.copy(isWifiSheetVisible = !it.isWifiSheetVisible) }
             DashboardEvent.ScanForWifiNetworks -> scanForNetworks()
@@ -157,6 +171,7 @@ class DashboardViewModel : ViewModel() {
             viewModelScope.launch {
                 val mode = if (isEnabled) "auto" else "manual"
                 database.getReference(path).child("mode").setValue(mode).await()
+                writeLog(if (isEnabled) "Mode changed to AUTO" else "Mode changed to MANUAL")
                 if (!isEnabled && uiState.value.isMotorOn) {
                     database.getReference(path).child("motState").setValue(false).await()
                     writeLog("Motor turned OFF due to disabling Auto-Mode")
@@ -176,6 +191,20 @@ class DashboardViewModel : ViewModel() {
                 if (newState) {
                     database.getReference(path).child("mode").setValue("manual").await()
                 }
+            }
+        }
+    }
+
+    private fun clearFault() {
+        devicePath?.let { path ->
+            viewModelScope.launch {
+                val ref = database.getReference(path)
+                ref.child("clearFault").setValue(true).await()
+                ref.child("fault").setValue(false).await()
+                ref.child("faultReason").setValue("NONE").await()
+                ref.child("dryRunState").setValue("IDLE").await()
+                ref.child("dryRunCooldownRemaining").setValue(0).await()
+                writeLog("Dry run / system fault cleared by user")
             }
         }
     }
@@ -219,8 +248,6 @@ class DashboardViewModel : ViewModel() {
             val logRef = database.getReference(path).child("logs")
             val slotRef = logRef.child("next_log_slot")
 
-            // Note: In real production code, transactions are better for counters,
-            // but this simple get/set works for this logic.
             slotRef.get().addOnSuccessListener { snapshot ->
                 val currentSlot = snapshot.getValue(Int::class.java) ?: 1
                 val timestamp = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault()).format(Date())
@@ -228,9 +255,18 @@ class DashboardViewModel : ViewModel() {
 
                 logRef.child("log_$currentSlot").setValue(logEntry)
 
-                val nextSlot = (currentSlot % 5) + 1
+                val nextSlot = (currentSlot % 10) + 1
                 slotRef.setValue(nextSlot)
             }
+        }
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        devicePath?.let { path ->
+            val deviceRef = database.getReference(path)
+            deviceListener?.let { deviceRef.removeEventListener(it) }
+            networkListener?.let { deviceRef.child("Network").removeEventListener(it) }
         }
     }
 }

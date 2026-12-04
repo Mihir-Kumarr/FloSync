@@ -11,6 +11,7 @@ import com.flosync.smarthome.ui.MainScreen
 import com.flosync.smarthome.ui.MainViewModel
 import com.flosync.smarthome.ui.SplashScreen
 import com.flosync.smarthome.ui.auth.AuthScreen
+import com.flosync.smarthome.ui.theme.ThemeMode
 import com.google.firebase.auth.FirebaseAuth
 
 object Routes {
@@ -20,7 +21,10 @@ object Routes {
 }
 
 @Composable
-fun AppNavigation() {
+fun AppNavigation(
+    themeMode: ThemeMode = ThemeMode.SYSTEM,
+    onThemeModeChange: (ThemeMode) -> Unit = {}
+) {
     val navController = rememberNavController()
     val mainViewModel: MainViewModel = viewModel()
     val isLoading by mainViewModel.isLoading.collectAsState()
@@ -34,7 +38,6 @@ fun AppNavigation() {
             SplashScreen(
                 isLoading = isLoading,
                 onLoadingComplete = {
-                    // When loading is finished, navigate based on the login state
                     val destination = if (isLoggedIn) Routes.MAIN_SCREEN else Routes.AUTH_SCREEN
                     navController.navigate(destination) {
                         popUpTo(Routes.SPLASH_SCREEN) { inclusive = true }
@@ -43,19 +46,25 @@ fun AppNavigation() {
             )
         }
         composable(Routes.AUTH_SCREEN) {
-            AuthScreen(onAuthSuccess = {
-                navController.navigate(Routes.MAIN_SCREEN) {
-                    popUpTo(Routes.AUTH_SCREEN) { inclusive = true }
+            AuthScreen(
+                onAuthSuccess = {
+                    navController.navigate(Routes.MAIN_SCREEN) {
+                        popUpTo(Routes.AUTH_SCREEN) { inclusive = true }
+                    }
                 }
-            })
+            )
         }
         composable(Routes.MAIN_SCREEN) {
-            MainScreen(onLogout = {
-                FirebaseAuth.getInstance().signOut()
-                navController.navigate(Routes.AUTH_SCREEN) {
-                    popUpTo(Routes.MAIN_SCREEN) { inclusive = true }
+            MainScreen(
+                themeMode = themeMode,
+                onThemeModeChange = onThemeModeChange,
+                onLogout = {
+                    FirebaseAuth.getInstance().signOut()
+                    navController.navigate(Routes.AUTH_SCREEN) {
+                        popUpTo(Routes.MAIN_SCREEN) { inclusive = true }
+                    }
                 }
-            })
+            )
         }
     }
 }

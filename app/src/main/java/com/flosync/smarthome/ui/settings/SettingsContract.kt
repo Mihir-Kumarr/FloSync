@@ -1,23 +1,29 @@
 package com.flosync.smarthome.ui.settings
 
-/**
- * Represents the state of the settings screen.
- */
 data class SettingsUiState(
-    val sonarSerialNumber: String = "",
-    val isLoading: Boolean = false,
+    val isLoading: Boolean = true,
     val error: String? = null,
     val successMessage: String? = null,
-    val currentHubSerial: String = "",
-    val currentSonarSerial: String = ""
+    val hubSerial: String = "",
+    val deviceId: String = "Pending sync",
+    val hardwareRevision: String = "REV-A",
+    val firmwareVersion: String = "Pending sync",
+    val apSsid: String = "FloSync-AP",
+    val wifiSsid: String = "Not Connected",
+    val sensorStatus: String = "Offline",
+    val waterLevel: Int = 0,
+    val tankCapacity: Int = 1000,
+    val fault: Boolean = false,
+    val faultReason: String = "NONE",
+    val dryRunEnabled: Boolean = true,
+    val dryRunState: String = "IDLE",
+    val dryRunCooldownRemaining: Int = 0,
+    val otaEnabled: Boolean = false
 )
 
-/**
- * Represents user actions on the settings screen.
- */
 sealed interface SettingsEvent {
-    data class OnSonarSerialChange(val value: String) : SettingsEvent
-    object PairNewSonar : SettingsEvent
-    object UnpairSonar : SettingsEvent // New event for unpairing
+    data class ToggleOta(val enabled: Boolean) : SettingsEvent
+    object ClearFault : SettingsEvent
+    object RebootHub : SettingsEvent
     object ClearMessages : SettingsEvent
 }

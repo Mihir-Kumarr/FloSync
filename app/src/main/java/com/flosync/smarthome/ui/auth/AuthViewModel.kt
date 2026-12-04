@@ -25,7 +25,6 @@ class AuthViewModel : ViewModel() {
             is AuthEvent.FullNameChanged -> _uiState.update { it.copy(fullName = event.value) }
             is AuthEvent.PhoneNumberChanged -> _uiState.update { it.copy(phoneNumber = event.value) }
             is AuthEvent.DeviceSerialChanged -> _uiState.update { it.copy(deviceSerialNumber = event.value) }
-            is AuthEvent.SonarSerialChanged -> _uiState.update { it.copy(sonarSerialNumber = event.value) }
             is AuthEvent.ToggleScreen -> _uiState.update { it.copy(isLoginScreen = !it.isLoginScreen) }
             AuthEvent.Submit -> handleSubmit()
         }
@@ -48,7 +47,7 @@ class AuthViewModel : ViewModel() {
         viewModelScope.launch {
             _uiState.update { it.copy(isLoading = true, error = null) }
             try {
-                auth.signInWithEmailAndPassword(uiState.value.emailOrPhone, uiState.value.password).await()
+                auth.signInWithEmailAndPassword(uiState.value.emailOrPhone.trim(), uiState.value.password).await()
                 _uiState.update { it.copy(isLoading = false, isAuthenticated = true) }
             } catch (e: Exception) {
                 _uiState.update { it.copy(isLoading = false, error = e.message) }
@@ -58,7 +57,8 @@ class AuthViewModel : ViewModel() {
 
     private fun signUp() {
         val currentState = uiState.value
-        if (currentState.fullName.isBlank() || currentState.emailOrPhone.isBlank() || currentState.password.isBlank() || currentState.deviceSerialNumber.isBlank()) {
+        val trimmedSerial = currentState.deviceSerialNumber.trim()
+        if (currentState.fullName.isBlank() || currentState.emailOrPhone.isBlank() || currentState.password.isBlank() || trimmedSerial.isBlank()) {
             _uiState.update { it.copy(error = "Please fill all required fields.") }
             return
         }
@@ -66,46 +66,90 @@ class AuthViewModel : ViewModel() {
         viewModelScope.launch {
             _uiState.update { it.copy(isLoading = true, error = null) }
             try {
-                // Step 1: Check if the device serial number is already in use
-                val deviceRef = database.getReference("devices").child(currentState.deviceSerialNumber)
+                val deviceRef = database.getReference("devices").child(trimmedSerial)
                 if (deviceRef.get().await().exists()) {
-                    throw Exception("This device serial number is already registered.")
+                    throw Exception("This hub serial number is already registered to an account.")
                 }
 
-                // Step 2: Create the user account
-                val authResult = auth.createUserWithEmailAndPassword(currentState.emailOrPhone, currentState.password).await()
+                val unclaimedRef = database.getReference("unclaimed_devices").child(trimmedSerial)
+                val unclaimedSnap = unclaimedRef.get().await()
+                if (!unclaimedSnap.exists()) {
+                    throw Exception("Hub serial not found in unclaimed devices. Power on your Hub and connect it to Wi-Fi first.")
+                }
+
+                val authResult = auth.createUserWithEmailAndPassword(
+                    currentState.emailOrPhone.trim(),
+                    currentState.password
+                ).await()
                 val user = authResult.user ?: throw Exception("Failed to create user.")
 
-                // Step 3: Create the database structure for the new ADMIN user
-                // The first user to sign up with a device becomes an admin.
                 val adminRef = database.getReference("admins").child(user.uid)
-                adminRef.child("adminInfo").setValue(mapOf("email" to user.email, "name" to currentState.fullName)).await()
+                adminRef.child("adminInfo").setValue(
+                    mapOf("email" to user.email, "name" to currentState.fullName.trim())
+                ).await()
 
-                // Save user data under the correct "Users" (capital U) path
                 val userRef = database.getReference("Users").child(user.uid)
                 val userData = UserData(
                     uid = user.uid,
-                    fullName = currentState.fullName,
-                    email = currentState.emailOrPhone,
-                    phoneNumber = currentState.phoneNumber,
-                    deviceSerialNumber = currentState.deviceSerialNumber
+                    fullName = currentState.fullName.trim(),
+                    email = currentState.emailOrPhone.trim(),
+                    phoneNumber = currentState.phoneNumber.trim(),
+                    deviceSerialNumber = trimmedSerial
                 )
                 userRef.setValue(userData).await()
 
-                // Create the complete device entry, linking it to the user
-                val newDevice = DeviceData(
-                    ownerUid = user.uid,
-                    sonarSerialNumber = currentState.sonarSerialNumber.ifBlank { null },
-                    deviceStatus = "offline",
-                    waterLevel = 0,
-                    motorStatus = "off",
-                    mode = "auto"
+                val unclaimedCfg = unclaimedSnap.child("config")
+                val initialDeviceId = unclaimedSnap.child("deviceId").getValue(String::class.java)
+                    ?.ifBlank { "Pending sync" } ?: "Pending sync"
+                val initialHwRev = unclaimedSnap.child("hardwareRevision").getValue(String::class.java)
+                    ?.ifBlank { "REV-B" } ?: "REV-B"
+                val initialFwVer = unclaimedSnap.child("firmwareVersion").getValue(String::class.java)
+                    ?.ifBlank { "Pending sync" } ?: "Pending sync"
+                val initialApSsid = unclaimedSnap.child("apSsid").getValue(String::class.java)
+                    ?.ifBlank { "FloSync-$trimmedSerial" } ?: "FloSync-$trimmedSerial"
+
+                val initialSensorToBottom = unclaimedCfg.child("sensorToBottom").getValue(Int::class.java) ?: 100
+                val initialUsableHeight = unclaimedCfg.child("usableHeight").getValue(Int::class.java) ?: 90
+                val initialTankCapacity = unclaimedCfg.child("tankCapacity").getValue(Int::class.java) ?: 1000
+                val initialMinLevel = unclaimedCfg.child("minWaterLevel").getValue(Int::class.java) ?: 30
+                val initialMaxLevel = unclaimedCfg.child("maxWaterLevel").getValue(Int::class.java) ?: 90
+                val initialDryRunEnabled = unclaimedCfg.child("dryRunEnabled").getValue(Boolean::class.java) ?: true
+                val initialDryRunTimeout = unclaimedCfg.child("dryRunTimeoutSec").getValue(Int::class.java) ?: 60
+                val initialDryRunMinRise = unclaimedCfg.child("dryRunMinRisePct").getValue(Int::class.java) ?: 2
+                val initialDryRunCooldown = unclaimedCfg.child("dryRunRetryCooldownSec").getValue(Int::class.java) ?: 300
+
+                val initialDevicePayload = mapOf(
+                    "ownerUid" to user.uid,
+                    "deviceId" to initialDeviceId,
+                    "hardwareRevision" to initialHwRev,
+                    "firmwareVersion" to initialFwVer,
+                    "apSsid" to initialApSsid,
+                    "deviceStatus" to "online",
+                    "sensorStatus" to "Offline",
+                    "waterLevel" to 0,
+                    "motState" to false,
+                    "mode" to "auto",
+                    "fault" to false,
+                    "faultReason" to "NONE",
+                    "dryRunState" to "IDLE",
+                    "dryRunCooldownRemaining" to 0,
+                    "otaEnabled" to false,
+                    "config" to mapOf(
+                        "sensorToBottom" to initialSensorToBottom,
+                        "usableHeight" to initialUsableHeight,
+                        "tankCapacity" to initialTankCapacity,
+                        "minWaterLevel" to initialMinLevel,
+                        "maxWaterLevel" to initialMaxLevel,
+                        "dryRunEnabled" to initialDryRunEnabled,
+                        "dryRunTimeoutSec" to initialDryRunTimeout,
+                        "dryRunMinRisePct" to initialDryRunMinRise,
+                        "dryRunRetryCooldownSec" to initialDryRunCooldown
+                    )
                 )
-                deviceRef.setValue(newDevice).await()
+                deviceRef.setValue(initialDevicePayload).await()
+                unclaimedRef.removeValue().await()
 
-                // Step 4: Update UI state to success
                 _uiState.update { it.copy(isLoading = false, isAuthenticated = true) }
-
             } catch (e: Exception) {
                 _uiState.update { it.copy(isLoading = false, error = e.message) }
             }
@@ -113,21 +157,10 @@ class AuthViewModel : ViewModel() {
     }
 }
 
-// Data class to hold the database structure for a user
 data class UserData(
     val uid: String = "",
     val fullName: String = "",
     val email: String = "",
     val phoneNumber: String = "",
     val deviceSerialNumber: String = ""
-)
-
-// Data class to hold the database structure for a device
-data class DeviceData(
-    val ownerUid: String = "",
-    val sonarSerialNumber: String? = null,
-    val deviceStatus: String = "offline",
-    val waterLevel: Int = 0,
-    val motorStatus: String = "off",
-    val mode: String = "auto"
 )

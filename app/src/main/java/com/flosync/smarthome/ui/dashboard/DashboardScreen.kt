@@ -1,42 +1,58 @@
 package com.flosync.smarthome.ui.dashboard
 
-import android.os.Build
 import android.widget.Toast
-import androidx.compose.animation.*
-import androidx.compose.animation.core.*
-import androidx.compose.foundation.*
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.*
+import androidx.compose.material.icons.filled.AutoMode
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.ErrorOutline
+import androidx.compose.material.icons.filled.HourglassTop
+import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.PowerSettingsNew
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Timer
+import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.scale
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.center
-import androidx.compose.ui.graphics.*
-import androidx.compose.ui.graphics.drawscope.DrawScope
-import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
-import com.flosync.smarthome.ui.theme.BlueGlow
-import com.flosync.smarthome.ui.theme.CyanGlow
+import com.flosync.smarthome.R
 import com.flosync.smarthome.ui.theme.FloSyncTheme
-import com.flosync.smarthome.ui.theme.IndigoGlow
-import kotlin.math.*
+import com.flosync.smarthome.ui.theme.LocalFloSyncColors
+import java.util.Locale
 
 @Composable
 fun DashboardScreen(
@@ -44,6 +60,7 @@ fun DashboardScreen(
     onNavigateToSettings: () -> Unit
 ) {
     val uiState by dashboardViewModel.uiState.collectAsState()
+    var showResetConfirmDialog by remember { mutableStateOf(false) }
 
     if (uiState.isWifiSheetVisible) {
         WifiBottomSheet(
@@ -57,605 +74,809 @@ fun DashboardScreen(
         )
     }
 
-    Box(modifier = Modifier.fillMaxSize()) {
-        PremiumBackgroundGradient()
-        AmbientLightingOrbs()
-
-        if (uiState.isSonarPaired) {
-            ModernFluidDashboard(uiState = uiState, onEvent = dashboardViewModel::onEvent)
-        } else {
-            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                PremiumPairPrompt(onNavigateToSettings = onNavigateToSettings)
+    if (showResetConfirmDialog) {
+        AlertDialog(
+            onDismissRequest = { showResetConfirmDialog = false },
+            icon = {
+                Icon(
+                    imageVector = Icons.Filled.Refresh,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.error
+                )
+            },
+            title = {
+                Text(
+                    text = stringResource(R.string.dashboard_reset_dialog_title),
+                    style = MaterialTheme.typography.headlineSmall
+                )
+            },
+            text = {
+                Text(
+                    text = stringResource(R.string.dashboard_reset_dialog_body),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showResetConfirmDialog = false
+                        dashboardViewModel.onEvent(DashboardEvent.ResetDevice)
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = MaterialTheme.colorScheme.onError
+                    ),
+                    modifier = Modifier.testTag("confirm_reset_hub_button")
+                ) {
+                    Text(stringResource(R.string.dashboard_reset_confirm))
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { showResetConfirmDialog = false },
+                    modifier = Modifier.testTag("cancel_reset_hub_button")
+                ) {
+                    Text(stringResource(R.string.dashboard_cancel))
+                }
             }
-        }
+        )
+    }
+
+    Box(
+        modifier = Modifier.fillMaxSize(),
+        contentAlignment = Alignment.TopCenter
+    ) {
+        BentoDashboardContent(
+            uiState = uiState,
+            onEvent = dashboardViewModel::onEvent,
+            onRequestReset = { showResetConfirmDialog = true },
+            onOpenDiagnostics = onNavigateToSettings
+        )
     }
 }
 
 @Composable
-fun ModernFluidDashboard(uiState: DashboardUiState, onEvent: (DashboardEvent) -> Unit) {
+private fun BentoDashboardContent(
+    uiState: DashboardUiState,
+    onEvent: (DashboardEvent) -> Unit,
+    onRequestReset: () -> Unit,
+    onOpenDiagnostics: () -> Unit
+) {
+    val isCooldown = uiState.dryRunState.equals("COOLDOWN", ignoreCase = true)
+    val isFaultActive = uiState.fault || uiState.dryRunState.equals("FAULT", ignoreCase = true)
+
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
-            .padding(16.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(16.dp)
+            .widthIn(max = 600.dp),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 24.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
+        // 1. Compact Connectivity Status Strip (Single-Hub + Wired Sensor)
         item {
-            PremiumStatusHeader(uiState = uiState)
-        }
-
-        item {
-            PremiumFluidGauge(
-                progress = uiState.waterLevel,
-                tankCapacity = uiState.tankCapacity, // Pass capacity
-                isMotorOn = uiState.isMotorOn,
-                sonarStatus = uiState.sonarStatus,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(300.dp)
+            ConnectivityStatusStrip(
+                ownerName = uiState.ownerName,
+                hubStatus = uiState.hubStatus,
+                sensorStatus = uiState.sensorStatus
             )
         }
 
+        // 2. Animated Dry Run Cooldown / Fault Protection Alert Banner
         item {
-            PremiumStatsRow(uiState = uiState)
+            AnimatedVisibility(
+                visible = isFaultActive || isCooldown,
+                enter = fadeIn() + expandVertically(),
+                exit = fadeOut() + shrinkVertically()
+            ) {
+                ProtectionAlertBanner(
+                    isFault = isFaultActive,
+                    isCooldown = isCooldown,
+                    faultReason = uiState.faultReason,
+                    cooldownRemainingSec = uiState.dryRunCooldownRemaining,
+                    onClearFault = { onEvent(DashboardEvent.ClearFault) }
+                )
+            }
         }
 
+        // 3. Hero Fluid Tank Gauge Card
+        item {
+            FluidTankGaugeCard(
+                progress = uiState.waterLevel,
+                tankCapacity = uiState.tankCapacity,
+                isMotorOn = uiState.isMotorOn,
+                sensorStatus = uiState.sensorStatus,
+                dryRunEnabled = uiState.dryRunEnabled,
+                dryRunState = uiState.dryRunState
+            )
+        }
+
+        // 4. Asymmetric Bento Row 1: Primary Pump Control + Last Run Telemetry
         item {
             Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(16.dp)
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(IntrinsicSize.Min),
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                PremiumStatCard(
-                    title = "Hub Wi-Fi",
-                    value = uiState.hubWifiSsid,
-                    icon = Icons.Default.Wifi,
-                    modifier = Modifier.weight(1f)
+                PumpPowerBentoCard(
+                    isMotorOn = uiState.isMotorOn,
+                    hubStatus = uiState.hubStatus,
+                    isFaultLocked = isFaultActive,
+                    onToggleMotor = { onEvent(DashboardEvent.ToggleMotorState) },
+                    modifier = Modifier
+                        .weight(1.25f)
+                        .fillMaxHeight()
                 )
-                PremiumStatCard(
-                    title = "System",
-                    value = if (uiState.hubStatus == "Online" && uiState.sonarStatus == "Online") "Healthy" else "Check",
-                    icon = Icons.Default.Info,
-                    modifier = Modifier.weight(1f)
+                LastRunBentoCard(
+                    lastRunDuration = uiState.lastRunDuration,
+                    isMotorOn = uiState.isMotorOn,
+                    isAutoMode = uiState.isAutoMode,
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
                 )
             }
         }
 
+        // 5. Full-Width Automation Mode Toggle Tile
         item {
-            PremiumControlPanel(
-                isMotorOn = uiState.isMotorOn,
+            AutoModeBentoCard(
                 isAutoMode = uiState.isAutoMode,
-                hubStatus = uiState.hubStatus,
-                onEvent = onEvent
+                onToggleAutoMode = { onEvent(DashboardEvent.SetAutoMode(it)) }
             )
+        }
+
+        // 6. Bento Row 2: Hub Wi-Fi Shortcut + System Health & Reset
+        item {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(IntrinsicSize.Min),
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                HubWifiBentoCard(
+                    ssid = uiState.hubWifiSsid,
+                    onClick = { onEvent(DashboardEvent.ToggleWifiSheet) },
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                )
+                SystemHealthBentoCard(
+                    hubStatus = uiState.hubStatus,
+                    sensorStatus = uiState.sensorStatus,
+                    isFault = isFaultActive,
+                    onOpenDiagnostics = onOpenDiagnostics,
+                    onRequestReset = onRequestReset,
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                )
+            }
         }
     }
 }
 
 @Composable
-fun PremiumFluidGauge(
-    progress: Int,
-    tankCapacity: Int, // New parameter
-    isMotorOn: Boolean,
-    sonarStatus: String,
-    modifier: Modifier = Modifier
+private fun ProtectionAlertBanner(
+    isFault: Boolean,
+    isCooldown: Boolean,
+    faultReason: String,
+    cooldownRemainingSec: Int,
+    onClearFault: () -> Unit
 ) {
-    val isSonarOnline = sonarStatus.lowercase() == "online"
+    val colorScheme = MaterialTheme.colorScheme
+    val containerColor = if (isFault) colorScheme.errorContainer else colorScheme.tertiaryContainer
+    val contentColor = if (isFault) colorScheme.onErrorContainer else colorScheme.onTertiaryContainer
 
-    // --- NEW: Calculate Volume ---
-    val currentVolume = (progress / 100f) * tankCapacity
-    val volumeText = "${currentVolume.toInt()} / $tankCapacity L"
-
-    val animatedProgress = remember { Animatable(0f) }
-    val infiniteTransition = rememberInfiniteTransition(label = "fluid_animation")
-    val waveOffset by infiniteTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = 2f * PI.toFloat(),
-        animationSpec = infiniteRepeatable(tween(if (isMotorOn) 2000 else 4000, easing = LinearEasing), RepeatMode.Restart),
-        label = "wave_offset"
-    )
-
-    LaunchedEffect(progress) {
-        animatedProgress.animateTo(
-            targetValue = progress / 100f,
-            animationSpec = tween(durationMillis = 1500, easing = LinearEasing)
-        )
+    val title = when {
+        isFault && faultReason.equals("DRY_RUN", ignoreCase = true) ->
+            "Dry Run Fault — Pump Locked"
+        isFault && faultReason.equals("SENSOR", ignoreCase = true) ->
+            "Wired Sonar Sensor Fault"
+        isFault -> "System Protection Fault"
+        isCooldown -> "Dry Run Detected — Retrying"
+        else -> ""
     }
 
-    val surfaceColor = MaterialTheme.colorScheme.surface
-    val onSurfaceColor = MaterialTheme.colorScheme.onSurface
-    val animatedGlowColor by animateColorAsState(
-        targetValue = if (isMotorOn) BlueGlow else CyanGlow.copy(alpha = 0.3f),
-        animationSpec = tween(durationMillis = 500),
-        label = "glowAnimation"
-    )
-
-    PremiumGlassCard(
-        modifier = modifier,
-        glowColor = animatedGlowColor
-    ) {
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(16.dp),
-            contentAlignment = Alignment.Center
-        ) {
-            Canvas(modifier = Modifier.fillMaxSize()) {
-                val radius = size.minDimension * 0.4f
-                val center = this.size.center
-                drawCircle(
-                    color = surfaceColor.copy(alpha = 0.1f),
-                    radius = radius,
-                    center = center,
-                    style = Stroke(width = 3.dp.toPx())
-                )
-                val sweepAngle = 360f * animatedProgress.value
-                drawArc(
-                    brush = if (isSonarOnline) Brush.sweepGradient(colors = listOf(CyanGlow, BlueGlow, IndigoGlow, CyanGlow)) else Brush.horizontalGradient(listOf(Color.Gray.copy(alpha = 0.3f), Color.Gray.copy(alpha = 0.3f))),
-                    startAngle = -90f,
-                    sweepAngle = sweepAngle,
-                    useCenter = false,
-                    topLeft = Offset(center.x - radius, center.y - radius),
-                    size = androidx.compose.ui.geometry.Size(radius * 2, radius * 2),
-                    style = Stroke(width = 8.dp.toPx(), cap = StrokeCap.Round)
-                )
-                val fluidRadius = radius * 0.8f
-                val fluidPath = Path().apply {
-                    addOval(androidx.compose.ui.geometry.Rect(center.x - fluidRadius, center.y - fluidRadius, center.x + fluidRadius, center.y + fluidRadius))
-                }
-                clipPath(fluidPath) {
-                    val waveHeight = size.height * (1 - animatedProgress.value)
-                    val wavePath = Path()
-                    wavePath.moveTo(center.x - fluidRadius, size.height)
-                    wavePath.lineTo(center.x - fluidRadius, waveHeight)
-                    for (x in 0..(fluidRadius * 2).toInt()) {
-                        val xPos = center.x - fluidRadius + x
-                        val waveAmplitude = if (isMotorOn) 15f else 8f
-                        val frequency = if (isMotorOn) 0.02f else 0.015f
-                        val yOffset = sin((x * frequency) + waveOffset) * waveAmplitude
-                        wavePath.lineTo(xPos, waveHeight + yOffset)
-                    }
-                    wavePath.lineTo(center.x + fluidRadius, size.height)
-                    wavePath.close()
-
-                    if (isSonarOnline) {
-                        drawPath(
-                            path = wavePath,
-                            brush = Brush.verticalGradient(colors = listOf(BlueGlow.copy(alpha = 0.8f), CyanGlow.copy(alpha = 0.9f)))
-                        )
-                    } else {
-                        drawPath(
-                            path = wavePath,
-                            color = Color.Gray.copy(alpha = 0.5f)
-                        )
-                    }
-                }
-            }
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                Text(
-                    text = if (isSonarOnline) "$progress%" else "--%",
-                    style = MaterialTheme.typography.displayLarge.copy(fontWeight = FontWeight.Black, fontSize = 48.sp, letterSpacing = 2.sp),
-                    color = if (isSonarOnline) onSurfaceColor else Color.Gray.copy(alpha = 0.7f)
-                )
-                Text(
-                    text = "Water Level",
-                    style = MaterialTheme.typography.labelLarge,
-                    color = onSurfaceColor.copy(alpha = 0.7f)
-                )
-
-                // --- NEW: Display calculated volume ---
-                if (isSonarOnline) {
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Text(
-                        text = volumeText,
-                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                        color = MaterialTheme.colorScheme.primary
-                    )
-                }
-
-                if (!isSonarOnline) {
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Text(
-                        text = "Sonar Offline",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = Color.Gray
-                    )
-                }
-
-                AnimatedVisibility(
-                    visible = isMotorOn,
-                    enter = fadeIn(animationSpec = tween(500)),
-                    exit = fadeOut(animationSpec = tween(500))
-                ) {
-                    Spacer(modifier = Modifier.height(8.dp))
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(50))
-                            .background(Color.Black.copy(alpha = 0.3f))
-                            .padding(horizontal = 8.dp, vertical = 4.dp)
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Box(modifier = Modifier.size(8.dp).background(Color(0xFF65F552), CircleShape))
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(
-                                text = "ACTIVE",
-                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold, letterSpacing = 1.sp),
-                                color = Color(0xFF65F552)
-                            )
-                        }
-                    }
-                }
-            }
+    val message = when {
+        isFault && faultReason.equals("DRY_RUN", ignoreCase = true) ->
+            "Water level did not rise even after the automatic retry. Check water supply, then clear the fault to resume."
+        isFault && faultReason.equals("SENSOR", ignoreCase = true) ->
+            "Ultrasonic sensor readings are out of range. Inspect sensor wiring on the Hub."
+        isCooldown -> {
+            val timeText = if (cooldownRemainingSec > 0) " in ${formatDuration(cooldownRemainingSec.toLong())}" else " soon"
+            "Pump paused due to low water rise. Hub will automatically retry once$timeText."
         }
+        else -> "Check Hub Diagnostics for more details."
     }
-}
 
-// ... (Rest of the file is the same as before)
-@Composable
-fun PremiumBackgroundGradient() {
-    val isDark = isSystemInDarkTheme()
-    Box(
+    Surface(
         modifier = Modifier
-            .fillMaxSize()
-            .background(
-                brush = if (isDark) {
-                    Brush.verticalGradient(
-                        colors = listOf(Color(0xFF0A0A0F), Color(0xFF151520), Color(0xFF1A1A2E))
-                    )
-                } else {
-                    Brush.verticalGradient(
-                        colors = listOf(Color(0xFFF8FAFC), Color(0xFFF1F5F9), Color(0xFFE2E8F0))
-                    )
-                }
-            )
-    )
-}
-
-@Composable
-fun AmbientLightingOrbs() {
-    val infiniteTransition = rememberInfiniteTransition(label = "ambient_orbs")
-    repeat(3) { index ->
-        val offsetX by infiniteTransition.animateFloat(
-            initialValue = 0.2f + (index * 0.3f),
-            targetValue = 0.8f - (index * 0.2f),
-            animationSpec = infiniteRepeatable(tween(8000 + (index * 2000), easing = LinearEasing), RepeatMode.Reverse),
-            label = "orb_x_$index"
-        )
-        val offsetY by infiniteTransition.animateFloat(
-            initialValue = 0.1f + (index * 0.2f),
-            targetValue = 0.9f - (index * 0.1f),
-            animationSpec = infiniteRepeatable(tween(10000 + (index * 1500), easing = LinearEasing), RepeatMode.Reverse),
-            label = "orb_y_$index"
-        )
-        val colors = listOf(BlueGlow, CyanGlow, IndigoGlow)
-        Canvas(modifier = Modifier.fillMaxSize()) {
-            val orbSize = size.width * 0.4f
-            drawCircle(
-                brush = Brush.radialGradient(
-                    colors = listOf(colors[index].copy(alpha = 0.1f), Color.Transparent),
-                    radius = orbSize
-                ),
-                radius = orbSize,
-                center = Offset(x = size.width * offsetX, y = size.height * offsetY)
-            )
-        }
-    }
-}
-
-@Composable
-fun PremiumStatusHeader(uiState: DashboardUiState) {
-    PremiumGlassCard(modifier = Modifier.fillMaxWidth()) {
-        Row(
+            .fillMaxWidth()
+            .testTag("dry_run_alert_banner"),
+        shape = RoundedCornerShape(24.dp),
+        color = containerColor,
+        border = BorderStroke(1.dp, contentColor.copy(alpha = 0.2f))
+    ) {
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(16.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            Column {
-                Text(
-                    text = "Smart Pump",
-                    style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold, letterSpacing = 0.5.sp),
-                    color = MaterialTheme.colorScheme.onSurface
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Icon(
+                    imageVector = if (isFault) Icons.Filled.ErrorOutline else Icons.Filled.HourglassTop,
+                    contentDescription = null,
+                    tint = contentColor,
+                    modifier = Modifier.size(22.dp)
                 )
                 Text(
-                    text = "System Control",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f)
+                    text = title,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = contentColor
                 )
             }
-            Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-                PremiumStatusDot(status = uiState.hubStatus, label = "Hub")
-                PremiumStatusDot(status = uiState.sonarStatus, label = "Sonar")
+
+            Text(
+                text = message,
+                style = MaterialTheme.typography.bodySmall,
+                color = contentColor.copy(alpha = 0.9f)
+            )
+
+            Button(
+                onClick = onClearFault,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = if (isFault) colorScheme.error else colorScheme.tertiary,
+                    contentColor = if (isFault) colorScheme.onError else colorScheme.onTertiary
+                ),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier
+                    .height(40.dp)
+                    .testTag("clear_fault_button")
+            ) {
+                Text(
+                    text = if (isFault) "Clear Fault" else "Cancel Retry & Reset",
+                    style = MaterialTheme.typography.labelLarge
+                )
             }
         }
     }
 }
 
 @Composable
-fun PremiumStatusDot(status: String, label: String) {
-    val isOnline = status.lowercase() == "online"
-    val statusColor = if (isOnline) Color(0xFF10B981) else Color(0xFFEF4444)
-    val pulseAnimation = rememberInfiniteTransition(label = "pulse")
-    val scale by pulseAnimation.animateFloat(
-        initialValue = 1f,
-        targetValue = if (isOnline) 1.2f else 1f,
-        animationSpec = infiniteRepeatable(tween(2000, easing = LinearEasing), RepeatMode.Reverse),
-        label = "pulse_scale"
-    )
-    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-        Box(
-            modifier = Modifier
-                .size(12.dp)
-                .scale(scale)
-                .background(brush = Brush.radialGradient(colors = listOf(statusColor, statusColor.copy(alpha = 0.3f))), shape = CircleShape)
-        )
-        Spacer(modifier = Modifier.height(4.dp))
-        Text(
-            text = label,
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
-        )
-    }
-}
-
-@Composable
-fun PremiumStatsRow(uiState: DashboardUiState) {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(16.dp)
-    ) {
-        PremiumStatCard(
-            title = "Last Run",
-            value = formatDuration(uiState.lastRunDuration),
-            icon = Icons.Default.Timer,
-            modifier = Modifier.weight(1f)
-        )
-        PremiumStatCard(
-            title = "Status",
-            value = if (uiState.isMotorOn) "Running" else "Idle",
-            icon = if (uiState.isMotorOn) Icons.Default.PlayArrow else Icons.Default.Pause,
-            modifier = Modifier.weight(1f)
-        )
-    }
-}
-
-@Composable
-fun PremiumStatCard(
-    title: String,
-    value: String,
-    icon: androidx.compose.ui.graphics.vector.ImageVector,
-    modifier: Modifier = Modifier
-) {
-    PremiumGlassCard(modifier = modifier) {
-        Column(
-            modifier = Modifier
-                .padding(12.dp)
-                .fillMaxSize(),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.Center
-        ) {
-            Icon(
-                imageVector = icon,
-                contentDescription = null,
-                tint = BlueGlow,
-                modifier = Modifier.size(24.dp)
-            )
-            Spacer(modifier = Modifier.height(8.dp))
-            Text(
-                text = value,
-                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                color = MaterialTheme.colorScheme.onSurface
-            )
-            Text(
-                text = title,
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f)
-            )
-        }
-    }
-}
-
-@Composable
-fun PremiumControlPanel(
-    isMotorOn: Boolean,
-    isAutoMode: Boolean,
+private fun ConnectivityStatusStrip(
+    ownerName: String,
     hubStatus: String,
-    onEvent: (DashboardEvent) -> Unit
+    sensorStatus: String
 ) {
-    val isHubOnline = hubStatus.lowercase() == "online"
-    val context = LocalContext.current
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 4.dp, vertical = 2.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = if (ownerName.isNotBlank()) "Hello, ${ownerName.substringBefore(" ")}" else "Smart Pump Hub",
+                style = MaterialTheme.typography.titleMedium,
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = "Wired Single-Hub Telemetry",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
 
-    PremiumGlassCard(modifier = Modifier.fillMaxWidth()) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 8.dp, vertical = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
-        ) {
-            PremiumIconButton(icon = Icons.Default.Schedule, contentDescription = "Schedule", onClick = { /* TODO */ })
-            PremiumIconButton(
-                icon = Icons.Default.AutoMode,
-                contentDescription = "Auto-Mode",
-                isToggled = isAutoMode,
-                onClick = { onEvent(DashboardEvent.SetAutoMode(!isAutoMode)) }
-            )
-            PremiumPowerButton(
-                isMotorOn = isMotorOn,
-                enabled = isHubOnline,
-                onClick = {
-                    if (isHubOnline) {
-                        onEvent(DashboardEvent.ToggleMotorState)
-                    } else {
-                        Toast.makeText(context, "Hub is offline.", Toast.LENGTH_SHORT).show()
-                    }
-                }
-            )
-            PremiumIconButton(icon = Icons.Default.Wifi, contentDescription = "Wi-Fi", onClick = { onEvent(DashboardEvent.ToggleWifiSheet) })
-            PremiumIconButton(icon = Icons.Default.Refresh, contentDescription = "Reset", onClick = { onEvent(DashboardEvent.ResetDevice) })
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            StatusPillChip(label = "Hub", status = hubStatus)
+            StatusPillChip(label = "Sensor", status = sensorStatus)
         }
     }
 }
 
 @Composable
-fun PremiumPowerButton(
-    isMotorOn: Boolean,
-    enabled: Boolean,
-    onClick: () -> Unit
-) {
-    val scale by animateFloatAsState(
-        targetValue = if (isMotorOn) 1.1f else 1f,
-        animationSpec = spring(dampingRatio = Spring.DampingRatioMediumBouncy),
-        label = "power_button_scale"
-    )
-    val buttonColor by animateColorAsState(
-        targetValue = if (isMotorOn) Color(0xFFEF4444) else Color(0xFF10B981),
-        animationSpec = tween(300),
-        label = "power_button_color"
-    )
-    Button(
-        onClick = onClick,
-        enabled = enabled,
-        modifier = Modifier
-            .size(72.dp)
-            .scale(scale),
-        shape = CircleShape,
-        colors = ButtonDefaults.buttonColors(
-            containerColor = buttonColor,
-            disabledContainerColor = Color.Gray.copy(alpha = 0.5f)
+private fun StatusPillChip(label: String, status: String) {
+    val isOnline = status.equals("online", ignoreCase = true)
+    val semanticColors = LocalFloSyncColors.current
+
+    val containerColor = if (isOnline) semanticColors.onlineContainer else semanticColors.offlineContainer
+    val contentColor = if (isOnline) semanticColors.onOnlineContainer else semanticColors.onOfflineContainer
+    val dotColor = if (isOnline) semanticColors.online else semanticColors.offline
+
+    val pulseTransition = rememberInfiniteTransition(label = "status_dot_$label")
+    val dotScale by pulseTransition.animateFloat(
+        initialValue = 1f,
+        targetValue = if (isOnline) 1.25f else 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(1600, easing = LinearEasing),
+            repeatMode = RepeatMode.Reverse
         ),
-        elevation = ButtonDefaults.buttonElevation(defaultElevation = 8.dp, pressedElevation = 2.dp)
-    ) {
-        Icon(
-            Icons.Default.PowerSettingsNew,
-            contentDescription = "Power",
-            modifier = Modifier.size(32.dp),
-            tint = Color.White
-        )
-    }
-}
-
-@Composable
-fun PremiumIconButton(
-    icon: androidx.compose.ui.graphics.vector.ImageVector,
-    contentDescription: String,
-    onClick: () -> Unit,
-    isToggled: Boolean = false,
-    enabled: Boolean = true
-) {
-    val scale by animateFloatAsState(
-        targetValue = if (isToggled) 1.1f else 1f,
-        animationSpec = spring(dampingRatio = Spring.DampingRatioMediumBouncy),
-        label = "icon_button_scale"
+        label = "dot_scale_$label"
     )
-    val tint = if (enabled) {
-        if (isToggled) BlueGlow else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.8f)
-    } else {
-        Color.Gray.copy(alpha = 0.5f)
-    }
 
-    IconButton(
-        onClick = onClick,
-        enabled = enabled,
-        modifier = Modifier
-            .size(56.dp)
-            .scale(scale)
+    Surface(
+        shape = RoundedCornerShape(50),
+        color = containerColor
     ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = contentDescription,
-            tint = tint,
-            modifier = Modifier.size(24.dp)
-        )
-    }
-}
-
-@Composable
-fun PremiumGlassCard(
-    modifier: Modifier = Modifier,
-    glowColor: Color = BlueGlow.copy(alpha = 0.1f),
-    content: @Composable BoxScope.() -> Unit
-) {
-    val isDark = isSystemInDarkTheme()
-    Box(modifier = modifier) {
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .graphicsLayer {
-                    shadowElevation = if (isDark) 8.dp.toPx() else 12.dp.toPx()
-                    shape = RoundedCornerShape(24.dp)
-                    clip = true
-                }
-        )
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(
-                    color = if (isDark) Color.White.copy(alpha = 0.05f) else Color.White.copy(alpha = 0.7f),
-                    shape = RoundedCornerShape(24.dp)
-                )
-                .border(
-                    width = 1.dp,
-                    color = if (isDark) Color.White.copy(alpha = 0.1f) else Color.White.copy(alpha = 0.5f),
-                    shape = RoundedCornerShape(24.dp)
-                ),
-            content = content
-        )
-    }
-}
-
-@Composable
-fun PremiumPairPrompt(onNavigateToSettings: () -> Unit) {
-    PremiumGlassCard(
-        modifier = Modifier
-            .fillMaxWidth(0.85f)
-            .aspectRatio(1f)
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(32.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.Center
+        Row(
+            modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             Box(
                 modifier = Modifier
-                    .size(80.dp)
-                    .background(brush = Brush.radialGradient(colors = listOf(BlueGlow.copy(alpha = 0.2f), Color.Transparent)), shape = CircleShape),
+                    .size(8.dp)
+                    .scale(dotScale)
+                    .clip(CircleShape)
+                    .background(dotColor)
+            )
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelMedium,
+                color = contentColor,
+                fontWeight = FontWeight.SemiBold
+            )
+        }
+    }
+}
+
+@Composable
+private fun PumpPowerBentoCard(
+    isMotorOn: Boolean,
+    hubStatus: String,
+    isFaultLocked: Boolean,
+    onToggleMotor: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val isHubOnline = hubStatus.equals("online", ignoreCase = true)
+    val context = LocalContext.current
+    val offlineToastText = stringResource(R.string.dashboard_hub_offline_toast)
+    val colorScheme = MaterialTheme.colorScheme
+    val semanticColors = LocalFloSyncColors.current
+
+    val cardContainer by animateColorAsState(
+        targetValue = when {
+            isFaultLocked -> colorScheme.errorContainer
+            !isHubOnline -> colorScheme.surfaceContainerHigh
+            isMotorOn -> semanticColors.onlineContainer
+            else -> colorScheme.primaryContainer
+        },
+        animationSpec = tween(300),
+        label = "pump_card_bg"
+    )
+
+    val cardOnContainer by animateColorAsState(
+        targetValue = when {
+            isFaultLocked -> colorScheme.onErrorContainer
+            !isHubOnline -> colorScheme.onSurfaceVariant
+            isMotorOn -> semanticColors.onOnlineContainer
+            else -> colorScheme.onPrimaryContainer
+        },
+        animationSpec = tween(300),
+        label = "pump_card_fg"
+    )
+
+    val buttonColor by animateColorAsState(
+        targetValue = when {
+            !isHubOnline || isFaultLocked -> colorScheme.outline.copy(alpha = 0.45f)
+            isMotorOn -> colorScheme.error
+            else -> colorScheme.primary
+        },
+        animationSpec = tween(300),
+        label = "pump_btn_color"
+    )
+
+    val buttonContentColor = when {
+        !isHubOnline || isFaultLocked -> colorScheme.onSurfaceVariant
+        isMotorOn -> colorScheme.onError
+        else -> colorScheme.onPrimary
+    }
+
+    val buttonScale by animateFloatAsState(
+        targetValue = if (isMotorOn) 1.03f else 1f,
+        animationSpec = spring(dampingRatio = Spring.DampingRatioMediumBouncy),
+        label = "pump_btn_scale"
+    )
+
+    Surface(
+        modifier = modifier,
+        shape = RoundedCornerShape(24.dp),
+        color = cardContainer,
+        tonalElevation = 1.dp
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(16.dp),
+            verticalArrangement = Arrangement.SpaceBetween
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = stringResource(R.string.dashboard_pump_control),
+                    style = MaterialTheme.typography.titleSmall,
+                    color = cardOnContainer
+                )
+                Icon(
+                    imageVector = when {
+                        isFaultLocked -> Icons.Filled.Warning
+                        isMotorOn -> Icons.Filled.PlayArrow
+                        else -> Icons.Filled.Pause
+                    },
+                    contentDescription = null,
+                    tint = cardOnContainer,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            Text(
+                text = when {
+                    isFaultLocked -> "Fault Locked"
+                    !isHubOnline -> "Hub Offline"
+                    isMotorOn -> "Running"
+                    else -> "Standby"
+                },
+                style = MaterialTheme.typography.headlineSmall,
+                color = cardOnContainer
+            )
+
+            Spacer(modifier = Modifier.height(14.dp))
+
+            Button(
+                onClick = {
+                    when {
+                        isFaultLocked -> Toast.makeText(
+                            context,
+                            "Clear the active fault above before starting the pump.",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                        isHubOnline -> onToggleMotor()
+                        else -> Toast.makeText(context, offlineToastText, Toast.LENGTH_SHORT).show()
+                    }
+                },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+                    .scale(buttonScale)
+                    .testTag("pump_power_button"),
+                shape = RoundedCornerShape(16.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = buttonColor,
+                    contentColor = buttonContentColor
+                ),
+                contentPadding = PaddingValues(horizontal = 12.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.PowerSettingsNew,
+                    contentDescription = null,
+                    modifier = Modifier.size(20.dp)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = if (isMotorOn) {
+                        stringResource(R.string.dashboard_stop_pump)
+                    } else {
+                        stringResource(R.string.dashboard_start_pump)
+                    },
+                    style = MaterialTheme.typography.labelLarge,
+                    maxLines = 1
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun LastRunBentoCard(
+    lastRunDuration: Long,
+    isMotorOn: Boolean,
+    isAutoMode: Boolean,
+    modifier: Modifier = Modifier
+) {
+    val colorScheme = MaterialTheme.colorScheme
+
+    Surface(
+        modifier = modifier,
+        shape = RoundedCornerShape(24.dp),
+        color = colorScheme.surfaceContainer,
+        border = BorderStroke(1.dp, colorScheme.outlineVariant.copy(alpha = 0.35f))
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(16.dp),
+            verticalArrangement = Arrangement.SpaceBetween
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(36.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(colorScheme.secondaryContainer),
                 contentAlignment = Alignment.Center
             ) {
                 Icon(
-                    Icons.Default.Sensors,
-                    contentDescription = "Sonar",
-                    modifier = Modifier.size(40.dp),
-                    tint = BlueGlow
+                    imageVector = Icons.Filled.Timer,
+                    contentDescription = null,
+                    tint = colorScheme.onSecondaryContainer,
+                    modifier = Modifier.size(20.dp)
                 )
             }
-            Spacer(modifier = Modifier.height(24.dp))
-            Text(
-                "Sonar Not Connected",
-                style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
-                color = MaterialTheme.colorScheme.onSurface
-            )
+
             Spacer(modifier = Modifier.height(12.dp))
-            Text(
-                "Connect your sonar device to monitor water levels and enable smart automation.",
-                textAlign = TextAlign.Center,
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f)
-            )
-            Spacer(modifier = Modifier.height(24.dp))
-            Button(
-                onClick = onNavigateToSettings,
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(16.dp),
-                colors = ButtonDefaults.buttonColors(containerColor = BlueGlow)
+
+            Column {
+                Text(
+                    text = formatDuration(lastRunDuration),
+                    style = MaterialTheme.typography.titleLarge,
+                    color = colorScheme.onSurface,
+                    maxLines = 1
+                )
+                Text(
+                    text = stringResource(R.string.dashboard_last_run),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colorScheme.onSurfaceVariant
+                )
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            Surface(
+                shape = RoundedCornerShape(50),
+                color = colorScheme.surfaceContainerHighest
             ) {
                 Text(
-                    "Connect Device",
-                    modifier = Modifier.padding(vertical = 4.dp),
-                    color = Color.White,
-                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold)
+                    text = if (isAutoMode) "Auto" else if (isMotorOn) "Manual Run" else "Manual",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun AutoModeBentoCard(
+    isAutoMode: Boolean,
+    onToggleAutoMode: (Boolean) -> Unit
+) {
+    val colorScheme = MaterialTheme.colorScheme
+    val containerColor by animateColorAsState(
+        targetValue = if (isAutoMode) {
+            colorScheme.tertiaryContainer.copy(alpha = 0.72f)
+        } else {
+            colorScheme.surfaceContainer
+        },
+        animationSpec = tween(250),
+        label = "auto_mode_bg"
+    )
+
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(24.dp))
+            .clickable { onToggleAutoMode(!isAutoMode) }
+            .testTag("auto_mode_card"),
+        shape = RoundedCornerShape(24.dp),
+        color = containerColor,
+        border = BorderStroke(1.dp, colorScheme.outlineVariant.copy(alpha = 0.35f))
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(44.dp)
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(
+                        if (isAutoMode) colorScheme.tertiary else colorScheme.surfaceContainerHighest
+                    ),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.AutoMode,
+                    contentDescription = null,
+                    tint = if (isAutoMode) colorScheme.onTertiary else colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(22.dp)
+                )
+            }
+
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = stringResource(R.string.dashboard_auto_mode_title),
+                    style = MaterialTheme.typography.titleMedium,
+                    color = colorScheme.onSurface
+                )
+                Text(
+                    text = if (isAutoMode) {
+                        stringResource(R.string.dashboard_auto_mode_on_desc)
+                    } else {
+                        stringResource(R.string.dashboard_auto_mode_off_desc)
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colorScheme.onSurfaceVariant
+                )
+            }
+
+            Switch(
+                checked = isAutoMode,
+                onCheckedChange = onToggleAutoMode,
+                modifier = Modifier.testTag("auto_mode_switch")
+            )
+        }
+    }
+}
+
+@Composable
+private fun HubWifiBentoCard(
+    ssid: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val colorScheme = MaterialTheme.colorScheme
+
+    Surface(
+        modifier = modifier
+            .clip(RoundedCornerShape(24.dp))
+            .clickable(onClick = onClick)
+            .testTag("hub_wifi_card"),
+        shape = RoundedCornerShape(24.dp),
+        color = colorScheme.surfaceContainer,
+        border = BorderStroke(1.dp, colorScheme.outlineVariant.copy(alpha = 0.35f))
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(16.dp),
+            verticalArrangement = Arrangement.SpaceBetween
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(36.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(colorScheme.primaryContainer),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.Wifi,
+                    contentDescription = stringResource(R.string.dashboard_hub_wifi),
+                    tint = colorScheme.onPrimaryContainer,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+
+            Spacer(modifier = Modifier.height(12.dp))
+
+            Column {
+                Text(
+                    text = ssid.ifBlank { "Not Connected" },
+                    style = MaterialTheme.typography.titleMedium,
+                    color = colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = stringResource(R.string.dashboard_hub_wifi),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colorScheme.onSurfaceVariant
+                )
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            Text(
+                text = stringResource(R.string.dashboard_tap_to_configure),
+                style = MaterialTheme.typography.labelMedium,
+                color = colorScheme.primary
+            )
+        }
+    }
+}
+
+@Composable
+private fun SystemHealthBentoCard(
+    hubStatus: String,
+    sensorStatus: String,
+    isFault: Boolean,
+    onOpenDiagnostics: () -> Unit,
+    onRequestReset: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val isHealthy = !isFault &&
+        hubStatus.equals("online", ignoreCase = true) &&
+        sensorStatus.equals("online", ignoreCase = true)
+    val colorScheme = MaterialTheme.colorScheme
+    val semanticColors = LocalFloSyncColors.current
+
+    Surface(
+        modifier = modifier
+            .clip(RoundedCornerShape(24.dp))
+            .clickable(onClick = onOpenDiagnostics),
+        shape = RoundedCornerShape(24.dp),
+        color = colorScheme.surfaceContainer,
+        border = BorderStroke(1.dp, colorScheme.outlineVariant.copy(alpha = 0.35f))
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(16.dp),
+            verticalArrangement = Arrangement.SpaceBetween
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(36.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(if (isHealthy) semanticColors.onlineContainer else semanticColors.offlineContainer),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = if (isHealthy) Icons.Filled.CheckCircle else Icons.Filled.Warning,
+                    contentDescription = null,
+                    tint = if (isHealthy) semanticColors.onOnlineContainer else semanticColors.onOfflineContainer,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+
+            Spacer(modifier = Modifier.height(12.dp))
+
+            Column {
+                Text(
+                    text = when {
+                        isFault -> "Fault Active"
+                        isHealthy -> "Healthy"
+                        else -> "Check Hub"
+                    },
+                    style = MaterialTheme.typography.titleMedium,
+                    color = colorScheme.onSurface,
+                    maxLines = 1
+                )
+                Text(
+                    text = "Tap for Diagnostics",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colorScheme.onSurfaceVariant
+                )
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            FilledTonalButton(
+                onClick = onRequestReset,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 40.dp)
+                    .testTag("reset_hub_button"),
+                shape = RoundedCornerShape(12.dp),
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.Refresh,
+                    contentDescription = null,
+                    modifier = Modifier.size(16.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = stringResource(R.string.dashboard_reset_hub),
+                    style = MaterialTheme.typography.labelMedium,
+                    maxLines = 1
                 )
             }
         }
@@ -665,13 +886,30 @@ fun PremiumPairPrompt(onNavigateToSettings: () -> Unit) {
 fun formatDuration(totalSeconds: Long): String {
     val minutes = totalSeconds / 60
     val seconds = totalSeconds % 60
-    return String.format("%02dm %02ds", minutes, seconds)
+    return String.format(Locale.getDefault(), "%02dm %02ds", minutes, seconds)
 }
 
 @Preview(showBackground = true, device = "spec:width=411dp,height=891dp")
 @Composable
-fun DashboardScreenPreview() {
-    FloSyncTheme(darkTheme = true) {
-        DashboardScreen(onNavigateToSettings = {})
+fun DashboardScreenPreviewLight() {
+    FloSyncTheme(darkTheme = false, dynamicColor = false) {
+        BentoDashboardContent(
+            uiState = DashboardUiState(
+                hubStatus = "Online",
+                sensorStatus = "Online",
+                waterLevel = 68,
+                isMotorOn = true,
+                isAutoMode = true,
+                ownerName = "Mihir Kumar",
+                lastRunDuration = 258,
+                hubWifiSsid = "Home_Fiber_2.4G",
+                tankCapacity = 1000,
+                dryRunEnabled = true,
+                dryRunState = "MONITORING"
+            ),
+            onEvent = {},
+            onRequestReset = {},
+            onOpenDiagnostics = {}
+        )
     }
 }

@@ -3,6 +3,7 @@ package com.flosync.smarthome.ui.dashboard
 sealed interface DashboardEvent {
     object ToggleMotorState : DashboardEvent
     data class SetAutoMode(val isEnabled: Boolean) : DashboardEvent
+    object ClearFault : DashboardEvent
     object ResetDevice : DashboardEvent
     object ToggleWifiSheet : DashboardEvent
     object ScanForWifiNetworks : DashboardEvent
@@ -12,7 +13,7 @@ sealed interface DashboardEvent {
 
 data class DashboardUiState(
     val hubStatus: String = "Offline",
-    val sonarStatus: String = "Offline",
+    val sensorStatus: String = "Offline",
     val waterLevel: Int = 0,
     val isMotorOn: Boolean = false,
     val isAutoMode: Boolean = false,
@@ -20,9 +21,12 @@ data class DashboardUiState(
     val isWifiSheetVisible: Boolean = false,
     val isScanningWifi: Boolean = false,
     val wifiNetworks: List<String> = emptyList(),
-    val isSonarPaired: Boolean = false,
     val lastRunDuration: Long = 0,
     val hubWifiSsid: String = "Not Connected",
-    // --- NEW: Tank Capacity State ---
-    val tankCapacity: Int = 1000 // Default to 1000L if not set
+    val tankCapacity: Int = 1000,
+    val fault: Boolean = false,
+    val faultReason: String = "NONE",
+    val dryRunEnabled: Boolean = true,
+    val dryRunState: String = "IDLE",
+    val dryRunCooldownRemaining: Int = 0
 )

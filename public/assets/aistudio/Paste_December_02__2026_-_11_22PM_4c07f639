@@ -1,0 +1,6852 @@
+/*
+
+   ==========================================================
+
+                         FloSync
+
+              Smart Tank / Pump Controller
+
+   ==========================================================
+
+
+
+   Board:
+
+     Wemos D1 Mini / ESP8266
+
+
+
+   WiFi:
+
+     ACCESS POINT MODE
+
+     SSID: FloSync
+
+     IP:   192.168.4.1
+
+
+
+   HC-SR04:
+
+     VCC   -> 5V
+
+     GND   -> GND
+
+     TRIG  -> D5 / GPIO14
+
+     ECHO  -> D6 / GPIO12
+
+              |
+
+              +-- VOLTAGE DIVIDER REQUIRED
+
+                  HC-SR04 ECHO can be 5V
+
+
+
+   Relay:
+
+     IN1   -> D1 / GPIO5
+
+     IN2   -> D2 / GPIO4
+
+
+
+   Push Button:
+
+     D7 / GPIO13 -> Button -> GND
+
+
+
+   ==========================================================
+
+*/
+
+
+
+
+
+#include <Arduino.h>
+
+#include <ESP8266WiFi.h>
+
+#include <ESP8266WebServer.h>
+
+#include <EEPROM.h>
+
+#include "FloSyncConfig.h"
+
+
+
+
+
+// ==========================================================
+
+// ACCESS POINT
+
+// ==========================================================
+
+
+
+// AP credentials are loaded from the factory-provisioned EEPROM.
+
+// DO NOT hardcode unit-specific credentials here.
+
+
+
+
+
+// ==========================================================
+
+// PINS
+
+// ==========================================================
+
+
+
+#define TRIG_PIN    D5
+
+#define ECHO_PIN    D6
+
+
+
+#define RELAY_PIN   D2
+
+#define RELAY2_PIN  D1
+
+
+
+#define BUTTON_PIN  D7
+
+
+
+// Common-cathode RGB LED
+
+#define RGB_R_PIN   D0
+
+#define RGB_G_PIN   D3
+
+#define RGB_B_PIN   D4
+
+
+
+
+
+// ==========================================================
+
+// RELAY LOGIC
+
+// ==========================================================
+
+
+
+// Most cheap relay modules are ACTIVE LOW.
+
+//
+
+// true  = LOW turns relay ON
+
+// false = HIGH turns relay ON
+
+
+
+const bool RELAY_ACTIVE_LOW = true;
+
+
+
+
+
+// ==========================================================
+
+// DEFAULT SETTINGS
+
+// ==========================================================
+
+
+
+float SENSOR_TO_BOTTOM_CM   = DEFAULT_SENSOR_TO_BOTTOM_CM;
+
+float TANK_USABLE_HEIGHT_CM = DEFAULT_USABLE_HEIGHT_CM;
+
+
+
+float PUMP_ON_LEVEL  = DEFAULT_PUMP_ON_LEVEL;
+
+float PUMP_OFF_LEVEL = DEFAULT_PUMP_OFF_LEVEL;
+
+
+
+
+
+// ==========================================================
+
+// SENSOR SETTINGS
+
+// ==========================================================
+
+
+
+const unsigned long SENSOR_INTERVAL_MS = 100;
+
+
+
+// HC-SR04 timeout
+
+const unsigned long SENSOR_TIMEOUT_US = 30000;
+
+
+
+
+// Trigger pulse used by the proven standalone sensor test.
+const unsigned int TRIGGER_TIME_US = 10;
+
+// Median + adaptive exponential filter (same algorithm as test sketch).
+#define MEDIAN_WINDOW 3
+float distanceHistory[MEDIAN_WINDOW];
+int distanceHistoryIndex = 0;
+bool distanceFilterInitialized = false;
+
+float filteredDistance = -1.0f;
+
+
+
+
+int currentLevel = -1;
+
+
+
+unsigned long lastSensorRead = 0;
+
+
+
+
+
+// ==========================================================
+
+// SENSOR FAULT
+
+// ==========================================================
+
+
+
+const int MAX_INVALID_SENSOR_READINGS = 10;
+
+
+
+int invalidSensorReadings = 0;
+
+bool sensorFault = false;
+
+unsigned long lastValidSensorAt = 0;
+
+
+
+
+
+// ==========================================================
+
+// PUMP SAFETY
+
+// ==========================================================
+
+
+
+// AUTO restart protection
+
+const unsigned long MIN_PUMP_OFF_MS = 30000UL;
+
+
+
+// Maximum continuous running time
+
+const unsigned long MAX_PUMP_RUNTIME_MS =
+
+  30UL * 60UL * 1000UL;
+
+
+
+
+
+bool pumpRunning = false;
+
+// User button override: blocks AUTO restart until level falls below PUMP_ON_LEVEL.
+
+bool autoButtonOffOverride = false;
+
+
+
+unsigned long pumpStartedAt = 0;
+
+
+
+unsigned long pumpStoppedAt = 0;
+
+
+
+
+
+// ==========================================================
+
+// SYSTEM MODE
+
+// ==========================================================
+
+
+
+enum SystemMode
+
+{
+
+  MODE_AUTO,
+
+  MODE_MANUAL,
+
+  MODE_FAULT
+
+};
+
+
+
+SystemMode currentMode = MODE_AUTO;
+
+
+
+
+
+// ==========================================================
+
+// POWER RESTORE
+
+// ==========================================================
+
+
+
+bool waitingForPowerRestoreCheck = true;
+
+
+
+
+
+// ==========================================================
+
+// BUTTON
+
+// ==========================================================
+
+
+
+// ==========================================================
+
+// BUTTON
+
+// ==========================================================
+
+//
+
+// Simple polling is used instead of an interrupt.
+
+// This keeps the button independent from Wi-Fi/web activity and
+
+// avoids GPIO0 interrupt-state edge cases on the ESP8266.
+
+
+
+bool buttonLastReading = HIGH;
+
+bool buttonStableState = HIGH;
+
+unsigned long buttonStateChangedAt = 0;
+
+
+
+const unsigned long BUTTON_DEBOUNCE_MS = 50;
+
+
+
+// ==========================================================
+
+// EEPROM / PROVISIONED CONFIGURATION
+
+// ==========================================================
+
+
+
+// The Provisioner and Production firmware MUST use the same
+
+// FloSyncConfig.h structure and EEPROM size.
+
+
+
+FloSyncEEPROM deviceData;
+
+
+
+// Compatibility RAM structure used by the existing pump/power
+
+// restore logic. It is NOT the EEPROM format anymore.
+
+struct RuntimePersistent
+
+{
+
+  uint32_t magic;
+
+  float sensorToBottom;
+
+  float usableHeight;
+
+  float pumpOnLevel;
+
+  float pumpOffLevel;
+
+  bool lastPumpRunning;
+
+  uint8_t lastMode;
+
+  uint8_t reserved[8];
+
+};
+
+
+
+RuntimePersistent persistent;
+
+
+
+bool provisioningValid = false;
+
+bool systemReady = false;
+
+bool webServerReady = false;
+
+
+
+
+
+// ==========================================================
+
+// SAVE EEPROM
+
+// ==========================================================
+
+
+
+void savePersistentData()
+
+{
+
+  // Keep the existing RAM compatibility structure synchronized.
+
+  persistent.magic = FLOSYNC_MAGIC;
+
+  persistent.sensorToBottom = SENSOR_TO_BOTTOM_CM;
+
+  persistent.usableHeight = TANK_USABLE_HEIGHT_CM;
+
+  persistent.pumpOnLevel = PUMP_ON_LEVEL;
+
+  persistent.pumpOffLevel = PUMP_OFF_LEVEL;
+
+  persistent.lastPumpRunning = pumpRunning;
+
+  persistent.lastMode = (uint8_t)currentMode;
+
+
+
+  // User configuration
+
+  deviceData.user.magic = FLOSYNC_MAGIC;
+
+  deviceData.user.version = FLOSYNC_CONFIG_VERSION;
+
+  deviceData.user.sensorToBottom = SENSOR_TO_BOTTOM_CM;
+
+  deviceData.user.usableHeight = TANK_USABLE_HEIGHT_CM;
+
+  deviceData.user.pumpOnLevel = PUMP_ON_LEVEL;
+
+  deviceData.user.pumpOffLevel = PUMP_OFF_LEVEL;
+
+
+
+  // Runtime configuration
+
+  deviceData.runtime.magic = FLOSYNC_MAGIC;
+
+  deviceData.runtime.version = FLOSYNC_CONFIG_VERSION;
+
+  deviceData.runtime.lastPumpRunning = pumpRunning;
+
+  deviceData.runtime.lastMode = (uint8_t)currentMode;
+
+
+
+  EEPROM.put(0, deviceData);
+
+
+
+  bool result = EEPROM.commit();
+
+
+
+  Serial.print("[EEPROM] Commit: ");
+
+  Serial.println(result ? "SUCCESS" : "FAILED");
+
+}
+
+
+
+
+
+// ==========================================================
+
+// LOAD EEPROM
+
+// ==========================================================
+
+
+
+bool loadPersistentData()
+
+{
+
+  EEPROM.get(0, deviceData);
+
+
+
+  // --------------------------------------------------------
+
+  // Factory provisioning must exist
+
+  // --------------------------------------------------------
+
+
+
+  if (deviceData.factory.magic != FLOSYNC_MAGIC ||
+
+      deviceData.factory.version != FLOSYNC_CONFIG_VERSION ||
+
+      deviceData.factory.apSsid[0] == '\0' ||
+
+      deviceData.factory.apPassword[0] == '\0' ||
+
+      strlen(deviceData.factory.deviceId) == 0 ||
+
+      strlen(deviceData.factory.serialNumber) == 0)
+
+  {
+
+    Serial.println();
+
+    Serial.println("========================================");
+
+    Serial.println("[ERROR] DEVICE NOT PROVISIONED");
+
+    Serial.println("========================================");
+
+    Serial.println();
+
+    Serial.println("Flash the FloSync Provisioner first.");
+
+    Serial.println("Production firmware will NOT use");
+
+    Serial.println("default WiFi credentials.");
+
+    Serial.println();
+
+
+
+    provisioningValid = false;
+
+    return false;
+
+  }
+
+
+
+  // --------------------------------------------------------
+
+  // Validate UserConfig
+
+  // --------------------------------------------------------
+
+
+
+  if (deviceData.user.magic != FLOSYNC_MAGIC ||
+
+      deviceData.user.version != FLOSYNC_CONFIG_VERSION)
+
+  {
+
+    Serial.println("[EEPROM] User config invalid.");
+
+    Serial.println("[EEPROM] Restoring factory defaults.");
+
+
+
+    deviceData.user.magic = FLOSYNC_MAGIC;
+
+    deviceData.user.version = FLOSYNC_CONFIG_VERSION;
+
+    deviceData.user.sensorToBottom = DEFAULT_SENSOR_TO_BOTTOM_CM;
+
+    deviceData.user.usableHeight = DEFAULT_USABLE_HEIGHT_CM;
+
+    deviceData.user.pumpOnLevel = DEFAULT_PUMP_ON_LEVEL;
+
+    deviceData.user.pumpOffLevel = DEFAULT_PUMP_OFF_LEVEL;
+
+  }
+
+
+
+  // --------------------------------------------------------
+
+  // Validate RuntimeData
+
+  // --------------------------------------------------------
+
+
+
+  if (deviceData.runtime.magic != FLOSYNC_MAGIC ||
+
+      deviceData.runtime.version != FLOSYNC_CONFIG_VERSION)
+
+  {
+
+    Serial.println("[EEPROM] Runtime data invalid.");
+
+    Serial.println("[EEPROM] Initializing runtime state.");
+
+
+
+    deviceData.runtime.magic = FLOSYNC_MAGIC;
+
+    deviceData.runtime.version = FLOSYNC_CONFIG_VERSION;
+
+    deviceData.runtime.lastPumpRunning = false;
+
+    deviceData.runtime.lastMode = MODE_AUTO;
+
+    deviceData.runtime.totalPumpStarts = 0;
+
+    deviceData.runtime.totalPumpRuntimeSeconds = 0;
+
+  }
+
+
+
+  // --------------------------------------------------------
+
+  // Restore user settings
+
+  // --------------------------------------------------------
+
+
+
+  SENSOR_TO_BOTTOM_CM = deviceData.user.sensorToBottom;
+
+  TANK_USABLE_HEIGHT_CM = deviceData.user.usableHeight;
+
+  PUMP_ON_LEVEL = deviceData.user.pumpOnLevel;
+
+  PUMP_OFF_LEVEL = deviceData.user.pumpOffLevel;
+
+
+
+  // Sanity-check stored configuration.
+
+  if (SENSOR_TO_BOTTOM_CM <= 0 ||
+
+      SENSOR_TO_BOTTOM_CM > 1000 ||
+
+      TANK_USABLE_HEIGHT_CM <= 0 ||
+
+      TANK_USABLE_HEIGHT_CM > 1000 ||
+
+      PUMP_ON_LEVEL < 0 ||
+
+      PUMP_ON_LEVEL > 100 ||
+
+      PUMP_OFF_LEVEL < 0 ||
+
+      PUMP_OFF_LEVEL > 100 ||
+
+      PUMP_ON_LEVEL >= PUMP_OFF_LEVEL)
+
+  {
+
+    Serial.println("[EEPROM] Stored settings invalid.");
+
+    Serial.println("[EEPROM] Restoring factory defaults.");
+
+
+
+    SENSOR_TO_BOTTOM_CM = DEFAULT_SENSOR_TO_BOTTOM_CM;
+
+    TANK_USABLE_HEIGHT_CM = DEFAULT_USABLE_HEIGHT_CM;
+
+    PUMP_ON_LEVEL = DEFAULT_PUMP_ON_LEVEL;
+
+    PUMP_OFF_LEVEL = DEFAULT_PUMP_OFF_LEVEL;
+
+  }
+
+
+
+  // Always physically start OFF.
+
+  pumpRunning = false;
+
+  currentMode = MODE_AUTO;
+
+
+
+  // Compatibility RAM state
+
+  persistent.magic = FLOSYNC_MAGIC;
+
+  persistent.sensorToBottom = SENSOR_TO_BOTTOM_CM;
+
+  persistent.usableHeight = TANK_USABLE_HEIGHT_CM;
+
+  persistent.pumpOnLevel = PUMP_ON_LEVEL;
+
+  persistent.pumpOffLevel = PUMP_OFF_LEVEL;
+
+  persistent.lastPumpRunning = deviceData.runtime.lastPumpRunning;
+
+  persistent.lastMode = deviceData.runtime.lastMode;
+
+
+
+  provisioningValid = true;
+
+
+
+  Serial.println();
+
+  Serial.println("========================================");
+
+  Serial.println("        PROVISIONED UNIT");
+
+  Serial.println("========================================");
+
+
+
+  Serial.print("Device ID       : ");
+
+  Serial.println(deviceData.factory.deviceId);
+
+
+
+  Serial.print("Serial Number   : ");
+
+  Serial.println(deviceData.factory.serialNumber);
+
+
+
+  Serial.print("Hardware Rev    : ");
+
+  Serial.println(deviceData.factory.hardwareRevision);
+
+
+
+  Serial.print("WiFi SSID       : ");
+
+  Serial.println(deviceData.factory.apSsid);
+
+
+
+  Serial.print("Device PIN      : ");
+
+  Serial.println(deviceData.factory.devicePin);
+
+
+
+  Serial.println();
+
+
+
+  Serial.print("Bottom          : ");
+
+  Serial.print(SENSOR_TO_BOTTOM_CM, 1);
+
+  Serial.println(" cm");
+
+
+
+  Serial.print("Usable Height   : ");
+
+  Serial.print(TANK_USABLE_HEIGHT_CM, 1);
+
+  Serial.println(" cm");
+
+
+
+  Serial.print("Pump ON         : ");
+
+  Serial.print(PUMP_ON_LEVEL, 1);
+
+  Serial.println("%");
+
+
+
+  Serial.print("Pump OFF        : ");
+
+  Serial.print(PUMP_OFF_LEVEL, 1);
+
+  Serial.println("%");
+
+
+
+  Serial.println("========================================");
+
+
+
+  // Do NOT save runtime state here.
+
+  // pumpRunning is intentionally forced OFF during boot, so calling
+
+  // savePersistentData() here would overwrite the previously stored
+
+  // lastPumpRunning value before power-restore logic can inspect it.
+
+
+
+  return true;
+
+}
+
+
+
+
+
+// ==========================================================
+
+// WEB SERVER
+
+// ==========================================================
+
+
+
+ESP8266WebServer server(80);
+
+
+
+
+
+// ==========================================================
+
+// MODE STRING
+
+// ==========================================================
+
+
+
+String modeToString()
+
+{
+
+  if (currentMode == MODE_AUTO)
+
+    return "AUTO";
+
+
+
+  if (currentMode == MODE_MANUAL)
+
+    return "MANUAL";
+
+
+
+  if (currentMode == MODE_FAULT)
+
+    return "FAULT";
+
+
+
+  return "UNKNOWN";
+
+}
+
+
+
+
+
+// ==========================================================
+// NON-BLOCKING MOTOR PUSH-BUTTON RELAY PULSES
+// IN1 / red STOP button: energize to OPEN its NC contact.
+// IN2 / green START button: energize to CLOSE its NO contact.
+// Both relay inputs are active-low; HIGH is the idle state.
+// ==========================================================
+
+const unsigned long RELAY_PULSE_MS = 500UL;
+int activeRelayPulsePin = -1;
+int pendingRelayPulsePin = -1;
+unsigned long relayPulseStartedAt = 0;
+
+void startRelayPulse(int pin)
+{
+  activeRelayPulsePin = pin;
+  relayPulseStartedAt = millis();
+  digitalWrite(activeRelayPulsePin, LOW);  // active-low relay ON
+  Serial.print("[RELAY] ");
+  Serial.print(pin == RELAY2_PIN ? "START / IN2" : "STOP / IN1");
+  Serial.println(" pulse started (500 ms)");
+}
+
+void setRelay(bool state)
+{
+  // Issue a short simulated push-button press, not a continuous output.
+  if (state == pumpRunning) return;
+
+  const int requestedPin = state ? RELAY2_PIN : RELAY_PIN;
+
+  // Queue a subsequent command rather than energizing both relays together.
+  if (activeRelayPulsePin != -1) {
+    pendingRelayPulsePin = requestedPin;
+    Serial.println("[RELAY] Pulse active; next command queued");
+    return;
+  }
+
+  startRelayPulse(requestedPin);
+}
+
+void serviceRelayPulses()
+{
+  if (activeRelayPulsePin != -1 &&
+      millis() - relayPulseStartedAt >= RELAY_PULSE_MS) {
+    digitalWrite(activeRelayPulsePin, HIGH); // return relay input to idle
+    Serial.println("[RELAY] Pulse ended; relay returned to idle");
+    activeRelayPulsePin = -1;
+
+    if (pendingRelayPulsePin != -1) {
+      int nextPin = pendingRelayPulsePin;
+      pendingRelayPulsePin = -1;
+      startRelayPulse(nextPin);
+    }
+  }
+}
+
+
+
+
+
+// ==========================================================
+
+// SAVE EEPROM
+
+// ==========================================================
+
+
+
+// ==========================================================
+
+// PUMP OFF
+
+// ==========================================================
+
+
+
+void pumpOff()
+
+{
+
+  setRelay(false);
+
+
+
+  if (pumpRunning)
+
+  {
+
+    // Account for the completed runtime before changing state.
+
+    unsigned long runtimeThisRun =
+
+      millis() - pumpStartedAt;
+
+
+
+    deviceData.runtime.totalPumpRuntimeSeconds +=
+
+      runtimeThisRun / 1000UL;
+
+
+
+    pumpRunning = false;
+
+
+
+    pumpStoppedAt = millis();
+
+
+
+    Serial.println(
+
+      "[PUMP] OFF"
+
+    );
+
+
+
+    savePersistentData();
+
+  }
+
+}
+
+
+
+
+
+// ==========================================================
+
+// CAN START PUMP?
+
+// ==========================================================
+
+
+
+bool canStartPump(
+
+  bool manualOverride
+
+)
+
+{
+
+  // Fault always blocks pump
+
+  if (currentMode == MODE_FAULT)
+
+    return false;
+
+
+
+
+
+  // Need valid sensor
+
+  if (currentLevel < 0)
+
+    return false;
+
+
+
+
+
+  // Absolute high-level protection
+
+  if (currentLevel >= 99)
+
+    return false;
+
+
+
+
+
+  // Manual command bypasses AUTO
+
+  // minimum-off timer.
+
+  if (manualOverride)
+
+    return true;
+
+
+
+
+
+  // First-ever start
+
+  if (pumpStoppedAt == 0)
+
+    return true;
+
+
+
+
+
+  // AUTO minimum OFF time
+
+  if (
+
+    millis() - pumpStoppedAt
+
+    >= MIN_PUMP_OFF_MS
+
+  )
+
+  {
+
+    return true;
+
+  }
+
+
+
+
+
+  return false;
+
+}
+
+
+
+
+
+// ==========================================================
+
+// PUMP ON
+
+// ==========================================================
+
+
+
+bool pumpOn(
+
+  bool manualOverride
+
+)
+
+{
+
+  if (pumpRunning)
+
+    return true;
+
+
+
+
+
+  if (
+
+    !canStartPump(
+
+      manualOverride
+
+    )
+
+  )
+
+  {
+
+    Serial.println(
+
+      "[PUMP] Start blocked"
+
+    );
+
+
+
+    return false;
+
+  }
+
+
+
+
+
+  setRelay(true);
+
+
+
+  pumpRunning = true;
+
+
+
+  pumpStartedAt = millis();
+
+
+
+  // Factory runtime statistic
+
+  deviceData.runtime.totalPumpStarts++;
+
+
+
+
+
+  Serial.println(
+
+    "[PUMP] ON"
+
+  );
+
+
+
+
+
+  savePersistentData();
+
+
+
+  return true;
+
+}
+
+
+
+
+
+// ==========================================================
+
+// HC-SR04
+
+// ==========================================================
+
+
+
+float readDistance()
+{
+  digitalWrite(TRIG_PIN, LOW);
+  delayMicroseconds(2);
+
+  digitalWrite(TRIG_PIN, HIGH);
+  delayMicroseconds(TRIGGER_TIME_US);
+  digitalWrite(TRIG_PIN, LOW);
+
+  unsigned long duration =
+      pulseIn(ECHO_PIN, HIGH, SENSOR_TIMEOUT_US);
+
+  if (duration == 0)
+    return -1.0f;
+
+  // Same fractional-centimetre calculation as the working test sketch.
+  return (duration * 0.0343f) / 2.0f;
+}
+
+// Median of three values: suppresses isolated echo spikes.
+float median3(float a, float b, float c)
+{
+  if (a > b) { float t = a; a = b; b = t; }
+  if (b > c) { float t = b; b = c; c = t; }
+  if (a > b) { float t = a; a = b; b = t; }
+  return b;
+}
+
+// EXACT filter logic from the standalone test that worked well.
+float filterDistance(float raw)
+{
+  if (!distanceFilterInitialized)
+  {
+    for (int i = 0; i < MEDIAN_WINDOW; i++)
+      distanceHistory[i] = raw;
+
+    distanceHistoryIndex = 0;
+    filteredDistance = raw;
+    distanceFilterInitialized = true;
+    return filteredDistance;
+  }
+
+  distanceHistory[distanceHistoryIndex] = raw;
+  distanceHistoryIndex =
+      (distanceHistoryIndex + 1) % MEDIAN_WINDOW;
+
+  float median = median3(
+      distanceHistory[0],
+      distanceHistory[1],
+      distanceHistory[2]);
+
+  float difference = fabsf(median - filteredDistance);
+  float alpha;
+
+  if (difference < 2.0f)
+    alpha = 0.18f;
+  else if (difference < 8.0f)
+    alpha = 0.35f;
+  else
+    alpha = 0.70f;
+
+  filteredDistance += alpha * (median - filteredDistance);
+  return filteredDistance;
+}
+
+// ==========================================================
+// PROCESS SENSOR - MEDIAN + ADAPTIVE FILTER
+// ==========================================================
+
+void processSensor()
+{
+  float d = readDistance();
+
+  // Validate against the configured tank geometry, not a hard-coded
+  // centimetre threshold. The geometry is loaded from EEPROM and can be
+  // changed in the web app. An echo closer than the intended full line is
+  // valid: it simply means the tank is at/above 100% of its usable range.
+  const bool calibrationValid =
+      SENSOR_TO_BOTTOM_CM > 0.0f &&
+      TANK_USABLE_HEIGHT_CM > 0.0f &&
+      TANK_USABLE_HEIGHT_CM <= SENSOR_TO_BOTTOM_CM;
+
+  if (calibrationValid && d > 0.0f && d <= SENSOR_TO_BOTTOM_CM)
+  {
+    invalidSensorReadings = 0;
+    sensorFault = false;
+    lastValidSensorAt = millis();
+
+    filteredDistance = filterDistance(d);
+
+    // A = sensor-to-bottom; B = usable height.
+    // Empty reference distance = A; intended full reference distance = A - B.
+    // Do not clamp the measured distance to the full-line distance: calculate
+    // from the real filtered reading, then clamp only the resulting percentage.
+    const float emptyDistance = SENSOR_TO_BOTTOM_CM;
+    const float fullDistance = SENSOR_TO_BOTTOM_CM - TANK_USABLE_HEIGHT_CM;
+
+    float percentage =
+        ((emptyDistance - filteredDistance) / TANK_USABLE_HEIGHT_CM) * 100.0f;
+    percentage = constrain(percentage, 0.0f, 100.0f);
+
+    // Use 1% resolution; no 5% quantization.
+    currentLevel = (int)roundf(percentage);
+
+    Serial.print("[SENSOR] Raw: ");
+    Serial.print(d, 2);
+    Serial.print(" cm | Filtered: ");
+    Serial.print(filteredDistance, 2);
+    Serial.print(" cm | Empty ref: ");
+    Serial.print(emptyDistance, 2);
+    Serial.print(" cm | Full ref: ");
+    Serial.print(fullDistance, 2);
+    Serial.print(" cm | Level: ");
+    Serial.print(currentLevel);
+    Serial.println("%");
+  }
+  else
+  {
+    invalidSensorReadings++;
+
+    Serial.print("[SENSOR] INVALID #");
+    Serial.println(invalidSensorReadings);
+
+    Serial.print("[SENSOR] Rejected distance: ");
+    Serial.print(d, 2);
+    Serial.println(" cm");
+
+    // Keep the last valid filtered value and existing fault behavior.
+    if (invalidSensorReadings >= MAX_INVALID_SENSOR_READINGS)
+    {
+      if (!sensorFault)
+        Serial.println("[SENSOR] FAULT - holding last valid value");
+      sensorFault = true;
+    }
+  }
+}
+
+
+
+// ==========================================================
+// AUTOMATIC CONTROL
+
+// ==========================================================
+
+
+
+void processPumpControl()
+
+{
+
+  // --------------------------------------------------------
+
+  // HARD SYSTEM FAULT
+
+  // --------------------------------------------------------
+
+
+
+  if (currentMode == MODE_FAULT)
+
+  {
+
+    pumpOff();
+
+    return;
+
+  }
+
+
+
+  // No valid reading has ever been obtained. Do not make an
+
+  // automatic decision until the first valid sensor value.
+
+  if (currentLevel < 0)
+
+    return;
+
+
+
+  // Button-forced OFF remains in AUTO until the tank falls below
+
+  // the normal AUTO start threshold.
+
+  if (autoButtonOffOverride)
+
+  {
+
+    if (currentLevel < PUMP_ON_LEVEL)
+
+    {
+
+      autoButtonOffOverride = false;
+
+      Serial.println("[AUTO] Level below ON threshold - button override cleared");
+
+    }
+
+    else
+
+    {
+
+      // Keep pump OFF from automatic control while override is active.
+
+      // A physical button press is handled separately and may start it.
+
+      if (pumpRunning)
+
+      {
+
+        setRelay(false);
+
+        pumpRunning = false;
+
+      }
+
+      return;
+
+    }
+
+  }
+
+
+
+  // A temporary ultrasonic fault holds the LAST VALID LEVEL.
+
+  // Do not let AUTO start/stop from stale data. Manual button
+
+  // control is still allowed and uses the last valid level.
+
+  if (sensorFault && currentMode == MODE_AUTO)
+
+    return;
+
+
+
+
+
+  // --------------------------------------------------------
+
+  // Absolute high-level cutoff
+
+  // --------------------------------------------------------
+
+
+
+  if (
+
+    currentLevel >= 99
+
+  )
+
+  {
+
+    if (pumpRunning)
+
+    {
+
+      Serial.println(
+
+        "[SAFETY] 99% CUTOFF"
+
+      );
+
+
+
+      pumpOff();
+
+    }
+
+
+
+    return;
+
+  }
+
+
+
+
+
+  // --------------------------------------------------------
+
+  // MANUAL
+
+  // --------------------------------------------------------
+
+
+
+  if (
+
+    currentMode == MODE_MANUAL
+
+  )
+
+  {
+
+    if (pumpRunning)
+
+    {
+
+      if (
+
+        millis() - pumpStartedAt
+
+        >= MAX_PUMP_RUNTIME_MS
+
+      )
+
+      {
+
+        Serial.println(
+
+          "[FAULT] MAX RUNTIME"
+
+        );
+
+
+
+
+
+        pumpOff();
+
+
+
+
+
+        currentMode =
+
+          MODE_FAULT;
+
+
+
+
+
+        savePersistentData();
+
+      }
+
+    }
+
+
+
+
+
+    return;
+
+  }
+
+
+
+
+
+  // --------------------------------------------------------
+
+  // AUTO
+
+  // --------------------------------------------------------
+
+
+
+  if (
+
+    currentMode == MODE_AUTO
+
+  )
+
+  {
+
+    // Start below ON threshold
+
+    if (!pumpRunning)
+
+    {
+
+      if (
+
+        currentLevel <
+
+        PUMP_ON_LEVEL
+
+      )
+
+      {
+
+        pumpOn(false);
+
+      }
+
+    }
+
+
+
+
+
+    // Stop at OFF threshold
+
+    else
+
+    {
+
+      if (
+
+        currentLevel >=
+
+        PUMP_OFF_LEVEL
+
+      )
+
+      {
+
+        pumpOff();
+
+      }
+
+
+
+
+
+      // Maximum runtime
+
+      else if (
+
+        millis() - pumpStartedAt
+
+        >= MAX_PUMP_RUNTIME_MS
+
+      )
+
+      {
+
+        Serial.println(
+
+          "[FAULT] MAX RUNTIME"
+
+        );
+
+
+
+
+
+        pumpOff();
+
+
+
+
+
+        currentMode =
+
+          MODE_FAULT;
+
+
+
+
+
+        savePersistentData();
+
+      }
+
+    }
+
+  }
+
+}
+
+
+
+
+
+// ==========================================================
+
+// PUSH BUTTON
+
+// ==========================================================
+
+
+
+void savePersistentData();
+
+
+
+void processButton()
+
+{
+
+  static bool lastButtonState = HIGH;
+
+  static unsigned long lastDebounceTime = 0;
+
+
+
+  bool reading = digitalRead(BUTTON_PIN);
+
+
+
+  if (reading != lastButtonState)
+
+  {
+
+    lastDebounceTime = millis();
+
+    lastButtonState = reading;
+
+  }
+
+
+
+  if ((millis() - lastDebounceTime) < BUTTON_DEBOUNCE_MS)
+
+    return;
+
+
+
+  // Only act on a new press.
+
+  static bool handled = false;
+
+
+
+  if (reading == LOW && !handled)
+
+  {
+
+    handled = true;
+
+
+
+    if (currentMode == MODE_FAULT)
+
+    {
+
+      Serial.println("[BUTTON] System fault - button ignored");
+
+      return;
+
+    }
+
+
+
+    if (currentLevel < 0)
+
+    {
+
+      Serial.println("[BUTTON] No valid sensor value yet");
+
+      return;
+
+    }
+
+
+
+    // If AUTO started the pump, button press = FORCE OFF.
+
+    // Stay in AUTO. Do not enter MANUAL.
+
+    if (currentMode == MODE_AUTO && pumpRunning)
+
+    {
+
+      setRelay(false);
+
+      pumpRunning = false;
+
+      autoButtonOffOverride = true;
+
+
+
+      Serial.println("[BUTTON] AUTO pump forced OFF");
+
+      Serial.println("[BUTTON] AUTO remains active; restart locked until < ON level");
+
+      savePersistentData();
+
+      return;
+
+    }
+
+
+
+    // AUTO + pump OFF: the button is always allowed to start the pump.
+
+    // This is a deliberate user command, so the AUTO-off latch is cleared.
+
+    // The controller remains in AUTO mode.
+
+    if (currentMode == MODE_AUTO && !pumpRunning)
+
+    {
+
+      autoButtonOffOverride = false;
+
+
+
+      setRelay(true);
+
+      pumpRunning = true;
+
+
+
+      Serial.println("[BUTTON] AUTO pump manually started");
+
+      savePersistentData();
+
+      return;
+
+    }
+
+
+
+    // MANUAL mode behavior retained.
+
+    if (currentMode == MODE_MANUAL)
+
+    {
+
+      if (pumpRunning)
+
+      {
+
+        setRelay(false);
+
+        pumpRunning = false;
+
+        currentMode = MODE_AUTO;
+
+        Serial.println("[BUTTON] Pump OFF -> AUTO");
+
+      }
+
+      else
+
+      {
+
+        setRelay(true);
+
+        pumpRunning = true;
+
+        Serial.println("[BUTTON] MANUAL pump ON");
+
+      }
+
+
+
+      savePersistentData();
+
+      return;
+
+    }
+
+  }
+
+
+
+  // Release arms the next press.
+
+  if (reading == HIGH)
+
+    handled = false;
+
+}
+
+
+
+
+
+// ==========================================================
+
+// POWER RESTORE
+
+// ==========================================================
+
+
+
+void processPowerRestore()
+
+{
+
+  if (
+
+    !waitingForPowerRestoreCheck
+
+  )
+
+  {
+
+    return;
+
+  }
+
+
+
+
+
+  // Wait for valid sensor
+
+  if (
+
+    currentLevel < 0
+
+  )
+
+  {
+
+    return;
+
+  }
+
+
+
+
+
+  waitingForPowerRestoreCheck =
+
+    false;
+
+
+
+
+
+  Serial.println(
+
+    "[POWER] SENSOR VALIDATED"
+
+  );
+
+
+
+
+
+  // --------------------------------------------------------
+
+  // Previous pump was OFF
+
+  // --------------------------------------------------------
+
+
+
+  if (
+
+    !persistent.lastPumpRunning
+
+  )
+
+  {
+
+    Serial.println(
+
+      "[POWER] Previous state OFF"
+
+    );
+
+
+
+
+
+    currentMode =
+
+      MODE_AUTO;
+
+
+
+
+
+    pumpRunning = false;
+
+
+
+    setRelay(false);
+
+
+
+
+
+    savePersistentData();
+
+
+
+
+
+    return;
+
+  }
+
+
+
+
+
+  // --------------------------------------------------------
+
+  // Previous pump was ON
+
+  // --------------------------------------------------------
+
+
+
+  Serial.println(
+
+    "[POWER] Previous state ON"
+
+  );
+
+
+
+
+
+  // Never restore at high level
+
+  if (
+
+    currentLevel >= 99
+
+  )
+
+  {
+
+    Serial.println(
+
+      "[POWER] HIGH LEVEL - KEEP OFF"
+
+    );
+
+
+
+
+
+    currentMode =
+
+      MODE_AUTO;
+
+
+
+
+
+    pumpRunning = false;
+
+
+
+    setRelay(false);
+
+
+
+
+
+    savePersistentData();
+
+
+
+
+
+    return;
+
+  }
+
+
+
+
+
+  // Restore previous mode
+
+  if (
+
+    persistent.lastMode ==
+
+    MODE_MANUAL
+
+  )
+
+  {
+
+    currentMode =
+
+      MODE_MANUAL;
+
+  }
+
+  else
+
+  {
+
+    currentMode =
+
+      MODE_AUTO;
+
+  }
+
+
+
+
+
+  Serial.print(
+
+    "[POWER] Restoring "
+
+  );
+
+
+
+  Serial.println(
+
+    modeToString()
+
+  );
+
+
+
+
+
+  pumpOn(true);
+
+}
+
+
+
+
+
+// ==========================================================
+
+// HTML
+
+// ==========================================================
+
+// ==========================================================
+
+// HTML / WEB UI
+
+// ==========================================================
+
+
+
+const char MAIN_PAGE[] PROGMEM = R"rawliteral(
+
+
+
+<!DOCTYPE html>
+
+<html lang="en">
+
+
+
+<head>
+
+
+
+<meta charset="UTF-8">
+
+
+
+<meta name="viewport"
+
+      content="width=device-width, initial-scale=1">
+
+
+
+<title>FloSync</title>
+
+
+
+<style>
+
+
+
+/* ==========================================================
+
+   GLOBAL
+
+   ========================================================== */
+
+
+
+* {
+
+  box-sizing: border-box;
+
+}
+
+
+
+body {
+
+  margin: 0;
+
+  padding: 0;
+
+
+
+  font-family:
+
+    -apple-system,
+
+    BlinkMacSystemFont,
+
+    "Segoe UI",
+
+    Roboto,
+
+    Arial,
+
+    sans-serif;
+
+
+
+  background: #f4f6f8;
+
+  color: #202124;
+
+}
+
+
+
+.container {
+
+  width: 100%;
+
+  max-width: 900px;
+
+
+
+  margin: auto;
+
+  padding: 18px;
+
+}
+
+
+
+/* ==========================================================
+
+   HEADER
+
+   ========================================================== */
+
+
+
+.header {
+
+  display: flex;
+
+  justify-content: space-between;
+
+  align-items: center;
+
+
+
+  margin-bottom: 18px;
+
+}
+
+
+
+.brand {
+
+  display: flex;
+
+  align-items: center;
+
+  gap: 12px;
+
+}
+
+
+
+.logo {
+
+  width: 46px;
+
+  height: 46px;
+
+
+
+  border-radius: 14px;
+
+
+
+  display: flex;
+
+  align-items: center;
+
+  justify-content: center;
+
+
+
+  background: #202124;
+
+  color: white;
+
+
+
+  font-size: 22px;
+
+  font-weight: bold;
+
+}
+
+
+
+.brand h1 {
+
+  margin: 0;
+
+  font-size: 25px;
+
+}
+
+
+
+.brand p {
+
+  margin: 2px 0 0;
+
+  color: #777;
+
+  font-size: 13px;
+
+}
+
+
+
+.connection {
+
+  display: flex;
+
+  align-items: center;
+
+  gap: 7px;
+
+
+
+  font-size: 13px;
+
+  color: #666;
+
+}
+
+
+
+.dot {
+
+  width: 9px;
+
+  height: 9px;
+
+
+
+  border-radius: 50%;
+
+
+
+  background: #777;
+
+}
+
+
+
+.dot.online {
+
+  background: #12a886;
+
+}
+
+
+
+/* ==========================================================
+
+   CARD
+
+   ========================================================== */
+
+
+
+.card {
+
+  background: white;
+
+
+
+  border-radius: 18px;
+
+
+
+  padding: 20px;
+
+
+
+  margin-bottom: 16px;
+
+
+
+  box-shadow:
+
+    0 2px 10px rgba(0,0,0,0.06);
+
+}
+
+
+
+.card-title {
+
+  display: flex;
+
+  justify-content: space-between;
+
+  align-items: center;
+
+
+
+  margin-bottom: 18px;
+
+}
+
+
+
+.card-title h2 {
+
+  margin: 0;
+
+
+
+  font-size: 18px;
+
+}
+
+
+
+.card-title span {
+
+  font-size: 12px;
+
+  color: #888;
+
+}
+
+
+
+/* ==========================================================
+
+   MAIN STATUS
+
+   ========================================================== */
+
+
+
+.status-grid {
+
+  display: grid;
+
+
+
+  grid-template-columns:
+
+    repeat(2, 1fr);
+
+
+
+  gap: 12px;
+
+}
+
+
+
+.status-box {
+
+  background: #f7f7f7;
+
+
+
+  border-radius: 14px;
+
+
+
+  padding: 15px;
+
+}
+
+
+
+.status-label {
+
+  font-size: 12px;
+
+  color: #777;
+
+
+
+  margin-bottom: 6px;
+
+}
+
+
+
+.status-value {
+
+  font-size: 20px;
+
+  font-weight: 700;
+
+}
+
+
+
+.big-level {
+
+  font-size: 54px;
+
+  line-height: 1;
+
+
+
+  font-weight: 800;
+
+
+
+  margin-bottom: 15px;
+
+}
+
+
+
+/* ==========================================================
+
+   LEVEL BAR
+
+   ========================================================== */
+
+
+
+.level-container {
+
+  margin-top: 10px;
+
+}
+
+
+
+.level-bar {
+
+  width: 100%;
+
+  height: 18px;
+
+
+
+  background: #e5e5e5;
+
+
+
+  border-radius: 20px;
+
+
+
+  overflow: hidden;
+
+}
+
+
+
+.level-fill {
+
+  height: 100%;
+
+
+
+  width: 0%;
+
+
+
+  background: #12a886;
+
+
+
+  border-radius: 20px;
+
+
+
+  transition:
+
+    width 0.5s ease;
+
+}
+
+
+
+.level-scale {
+
+  display: flex;
+
+
+
+  justify-content: space-between;
+
+
+
+  margin-top: 7px;
+
+
+
+  font-size: 11px;
+
+
+
+  color: #888;
+
+}
+
+
+
+/* ==========================================================
+
+   BADGES
+
+   ========================================================== */
+
+
+
+.badge {
+
+  display: inline-flex;
+
+
+
+  align-items: center;
+
+
+
+  padding: 6px 11px;
+
+
+
+  border-radius: 20px;
+
+
+
+  font-size: 12px;
+
+
+
+  font-weight: 700;
+
+}
+
+
+
+.badge-auto {
+
+  background: #eeeeee;
+
+  color: #222;
+
+}
+
+
+
+.badge-manual {
+
+  background: #12a886;
+
+  color: white;
+
+}
+
+
+
+.badge-fault {
+
+  background: #555;
+
+  color: white;
+
+}
+
+
+
+.badge-on {
+
+  background: #12a886;
+
+  color: white;
+
+}
+
+
+
+.badge-off {
+
+  background: #e8e8e8;
+
+  color: #555;
+
+}
+
+
+
+/* ==========================================================
+
+   DEVICE INFORMATION
+
+   ========================================================== */
+
+
+
+.info-grid {
+
+  display: grid;
+
+
+
+  grid-template-columns:
+
+    repeat(2, 1fr);
+
+
+
+  gap: 10px;
+
+}
+
+
+
+.info-row {
+
+  padding: 13px;
+
+
+
+  background: #f7f7f7;
+
+
+
+  border-radius: 12px;
+
+}
+
+
+
+.info-label {
+
+  font-size: 11px;
+
+
+
+  color: #888;
+
+
+
+  margin-bottom: 4px;
+
+}
+
+
+
+.info-value {
+
+  font-size: 15px;
+
+
+
+  font-weight: 600;
+
+
+
+  word-break: break-word;
+
+}
+
+
+
+/* ==========================================================
+
+   CONTROL BUTTONS
+
+   ========================================================== */
+
+
+
+.button-grid {
+
+  display: grid;
+
+
+
+  grid-template-columns:
+
+    repeat(3, 1fr);
+
+
+
+  gap: 10px;
+
+}
+
+
+
+button {
+
+  width: 100%;
+
+
+
+  border: none;
+
+
+
+  border-radius: 12px;
+
+
+
+  padding: 14px 10px;
+
+
+
+  font-size: 14px;
+
+
+
+  font-weight: 700;
+
+
+
+  cursor: pointer;
+
+
+
+  transition:
+
+    transform 0.1s ease,
+
+    opacity 0.2s ease;
+
+}
+
+
+
+button:active {
+
+  transform: scale(0.97);
+
+}
+
+
+
+.btn-dark {
+
+  background: #12a886;
+
+  color: white;
+
+}
+
+
+
+.btn-light {
+
+  background: #e9e9e9;
+
+  color: #222;
+
+}
+
+
+
+.btn-outline {
+
+  background: white;
+
+
+
+  color: #222;
+
+
+
+  border: 1px solid #ddd;
+
+}
+
+
+
+/* ==========================================================
+
+   SETTINGS
+
+   ========================================================== */
+
+
+
+.field {
+
+  margin-bottom: 14px;
+
+}
+
+
+
+.field label {
+
+  display: block;
+
+
+
+  font-size: 13px;
+
+
+
+  font-weight: 600;
+
+
+
+  margin-bottom: 6px;
+
+}
+
+
+
+.field input {
+
+  width: 100%;
+
+
+
+  padding: 13px;
+
+
+
+  border: 1px solid #ddd;
+
+
+
+  border-radius: 10px;
+
+
+
+  font-size: 16px;
+
+
+
+  outline: none;
+
+
+
+  background: #fafafa;
+
+}
+
+
+
+.field input:focus {
+
+  border-color: #777;
+
+
+
+  background: white;
+
+}
+
+
+
+.settings-grid {
+
+  display: grid;
+
+
+
+  grid-template-columns:
+
+    repeat(2, 1fr);
+
+
+
+  gap: 12px;
+
+}
+
+
+
+.save-button {
+
+  margin-top: 4px;
+
+
+
+  background: #12a886;
+
+
+
+  color: white;
+
+}
+
+
+
+#saveResult {
+
+  margin-top: 10px;
+
+
+
+  font-size: 13px;
+
+
+
+  font-weight: 600;
+
+
+
+  min-height: 18px;
+
+}
+
+
+
+/* ==========================================================
+
+   FOOTER
+
+   ========================================================== */
+
+
+
+.footer {
+
+  text-align: center;
+
+
+
+  color: #999;
+
+
+
+  font-size: 11px;
+
+
+
+  padding: 10px 0 20px;
+
+}
+
+
+
+/* ==========================================================
+
+   MOBILE
+
+   ========================================================== */
+
+
+
+@media (max-width: 600px) {
+
+
+
+  .container {
+
+    padding: 12px;
+
+  }
+
+
+
+  .header {
+
+    align-items: flex-start;
+
+  }
+
+
+
+  .connection {
+
+    font-size: 11px;
+
+  }
+
+
+
+  .status-grid {
+
+    grid-template-columns: 1fr 1fr;
+
+  }
+
+
+
+  .info-grid {
+
+    grid-template-columns: 1fr;
+
+  }
+
+
+
+  .settings-grid {
+
+    grid-template-columns: 1fr;
+
+  }
+
+
+
+  .button-grid {
+
+    grid-template-columns: 1fr;
+
+  }
+
+
+
+  .big-level {
+
+    font-size: 46px;
+
+  }
+
+
+
+}
+
+
+
+
+.brand-name { color:#0a4f91; letter-spacing:-.7px; font-weight:800; }
+.brand-name span { color:#22b8ce; }
+.card { border:1px solid #d9eaf4; box-shadow:0 5px 18px rgba(12,68,110,.055); border-radius:18px; }
+.card-title h2 { color:#123e68; }
+.btn-dark, .save-button { background:#123e68 !important; }
+.footer { color:#56718a; text-align:center; font-size:12px; padding:20px 8px 8px; }
+.about-copy { color:#526b80; line-height:1.65; font-size:14px; }
+.about-tag { display:inline-block; background:#e3f8fb; color:#087d91; padding:5px 9px; border-radius:99px; font-size:11px; font-weight:700; letter-spacing:.4px; }
+
+
+
+/* FloSync brand palette: blue icon and blue-gradient wordmark */
+.logo {
+  background: linear-gradient(145deg, #168bd2 0%, #0752b8 100%) !important;
+  color: #ffffff;
+  box-shadow: 0 5px 14px rgba(13, 103, 190, 0.20);
+}
+.brand-name {
+  background: linear-gradient(90deg, #20c9df 0%, #2394e8 48%, #1458d4 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  -webkit-text-fill-color: transparent;
+  color: #1767cf;
+  letter-spacing: -0.7px;
+  font-weight: 800;
+}
+.brand-name span {
+  background: inherit;
+  -webkit-background-clip: text;
+  background-clip: text;
+  -webkit-text-fill-color: transparent;
+  color: transparent;
+}
+</style>
+
+
+
+</head>
+
+
+
+
+
+<body>
+
+
+
+<div class="container">
+
+
+
+
+
+<!-- ======================================================
+
+     HEADER
+
+     ====================================================== -->
+
+
+
+<div class="header">
+
+
+
+  <div class="brand">
+
+
+
+    <div class="logo" aria-label="FloSync logo">
+      <svg viewBox="0 0 48 48" width="32" height="32" role="img" aria-label="Water drop and sonar waves">
+        <g fill="none" stroke="white" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M13 14 Q24 3 35 14"/><path d="M17 19 Q24 12 31 19"/>
+          <path d="M24 20 C21 26 15 31 15 36 A9 9 0 0 0 33 36 C33 31 27 26 24 20Z"/>
+        </g>
+      </svg>
+    </div>
+
+
+
+    <div>
+
+
+
+      <h1 class="brand-name">Flo<span>Sync</span></h1>
+
+
+
+      <p>Smart Tank Controller</p>
+
+
+
+    </div>
+
+
+
+  </div>
+
+
+
+
+
+  <div class="connection">
+
+
+
+    <div id="connectionDot"
+
+         class="dot online">
+
+    </div>
+
+
+
+    <span id="connectionText">
+
+      Connected
+
+    </span>
+
+
+
+  </div>
+
+
+
+</div>
+
+
+
+
+
+<!-- ======================================================
+
+     WATER LEVEL
+
+     ====================================================== -->
+
+
+
+<div class="card">
+
+
+
+  <div class="card-title">
+
+
+
+    <h2>Tank Level</h2>
+
+
+
+    <span id="distance">
+
+      ---
+
+    </span>
+
+
+
+  </div>
+
+
+
+
+
+  <div class="big-level">
+
+
+
+    <span id="level">
+
+      ---
+
+    </span>
+
+
+
+  </div>
+
+
+
+
+
+  <div class="level-container">
+
+
+
+    <div class="level-bar">
+
+
+
+      <div
+
+        id="levelFill"
+
+        class="level-fill">
+
+      </div>
+
+
+
+    </div>
+
+
+
+
+
+    <div class="level-scale">
+
+
+
+      <span>0%</span>
+
+
+
+      <span>25%</span>
+
+
+
+      <span>50%</span>
+
+
+
+      <span>75%</span>
+
+
+
+      <span>100%</span>
+
+
+
+    </div>
+
+
+
+  </div>
+
+
+
+</div>
+
+
+
+
+
+<!-- ======================================================
+
+     LIVE STATUS
+
+     ====================================================== -->
+
+
+
+<div class="card">
+
+
+
+  <div class="card-title">
+
+
+
+    <h2>Live Status</h2>
+
+
+
+    <span id="lastUpdate">
+
+      Updating...
+
+    </span>
+
+
+
+  </div>
+
+
+
+
+
+  <div class="status-grid">
+
+
+
+
+
+    <div class="status-box">
+
+
+
+      <div class="status-label">
+
+        MODE
+
+      </div>
+
+
+
+      <div id="mode"
+
+           class="status-value">
+
+
+
+        ---
+
+
+
+      </div>
+
+
+
+    </div>
+
+
+
+
+
+    <div class="status-box">
+
+
+
+      <div class="status-label">
+
+        PUMP
+
+      </div>
+
+
+
+      <div id="pump"
+
+           class="status-value">
+
+
+
+        ---
+
+
+
+      </div>
+
+
+
+    </div>
+
+
+
+
+
+  </div>
+
+
+
+</div>
+
+
+
+
+
+<!-- ======================================================
+
+     PUMP CONTROL
+
+     ====================================================== -->
+
+
+
+<div class="card">
+
+
+
+  <div class="card-title">
+
+
+
+    <h2>Pump Control</h2>
+
+
+
+    <span>
+
+      Manual / Automatic
+
+    </span>
+
+
+
+  </div>
+
+
+
+
+
+  <div class="button-grid">
+
+
+
+
+
+    <button
+
+      class="btn-dark"
+
+      onclick="manualOn()">
+
+
+
+      MANUAL ON
+
+
+
+    </button>
+
+
+
+
+
+    <button
+
+      class="btn-light"
+
+      onclick="manualOff()">
+
+
+
+      MANUAL OFF
+
+
+
+    </button>
+
+
+
+
+
+    <button
+
+      class="btn-outline"
+
+      onclick="autoMode()">
+
+
+
+      AUTO MODE
+
+
+
+    </button>
+
+
+
+
+
+  </div>
+
+
+
+
+
+  <button
+
+    class="btn-light"
+
+    style="margin-top:10px"
+
+    onclick="clearFault()">
+
+
+
+    CLEAR FAULT
+
+
+
+  </button>
+
+
+
+
+
+</div>
+
+
+
+
+
+<!-- ======================================================
+
+     TANK SETTINGS
+
+     ====================================================== -->
+
+
+
+<div class="card">
+
+
+
+  <div class="card-title">
+
+
+
+    <h2>Tank Settings</h2>
+
+
+
+    <span>
+
+      Stored on device
+
+    </span>
+
+
+
+  </div>
+
+
+
+
+
+  <div class="settings-grid">
+
+
+
+
+
+    <div class="field">
+
+
+
+      <label>
+
+        Sensor to Bottom (cm)
+
+      </label>
+
+
+
+      <input
+
+        id="bottom"
+
+        type="number"
+
+        step="0.1"
+
+        value="%BOTTOM%"
+
+        autocomplete="off">
+
+
+
+    </div>
+
+
+
+
+
+    <div class="field">
+
+
+
+      <label>
+
+        Usable Tank Height (cm)
+
+      </label>
+
+
+
+      <input
+
+        id="usable"
+
+        type="number"
+
+        step="0.1"
+
+        value="%USABLE%"
+
+        autocomplete="off">
+
+
+
+    </div>
+
+
+
+
+
+    <div class="field">
+
+
+
+      <label>
+
+        Pump ON Level (%)
+
+      </label>
+
+
+
+      <input
+
+        id="onLevel"
+
+        type="number"
+
+        step="0.1"
+
+        value="%ONLEVEL%"
+
+        autocomplete="off">
+
+
+
+    </div>
+
+
+
+
+
+    <div class="field">
+
+
+
+      <label>
+
+        Pump OFF Level (%)
+
+      </label>
+
+
+
+      <input
+
+        id="offLevel"
+
+        type="number"
+
+        step="0.1"
+
+        value="%OFFLEVEL%"
+
+        autocomplete="off">
+
+
+
+    </div>
+
+
+
+
+
+  </div>
+
+
+
+
+
+  <button
+
+    class="save-button"
+
+    onclick="saveSettings()">
+
+
+
+    SAVE SETTINGS
+
+
+
+  </button>
+
+
+
+
+
+  <div id="saveResult"></div>
+
+
+
+</div>
+
+
+
+
+
+
+<!-- ABOUT FLOSYNC / COMPANY -->
+<div class="card">
+  <div class="card-title"><h2>About FloSync</h2><span class="about-tag">BY INVIOTA INNOVATIONS</span></div>
+  <p class="about-copy"><strong>FloSync</strong> is a smart, non-contact water level and pump management system by <strong>InvIoTa Innovations Private Limited</strong>. It monitors your overhead tank and helps automate pump operation to reduce overflow and manual supervision.</p>
+  <p class="about-copy">Connect locally to monitor live water level, review pump status, and configure your tank measurements and operating thresholds.</p>
+</div>
+
+<!-- ======================================================
+
+     DEVICE INFORMATION
+
+     ====================================================== -->
+
+
+
+<div class="card">
+
+
+
+  <div class="card-title">
+
+
+
+    <h2>Device Information</h2>
+
+
+
+    <span>
+
+      Factory Data
+
+    </span>
+
+
+
+  </div>
+
+
+
+
+
+  <div class="info-grid">
+
+
+
+
+
+    <div class="info-row">
+
+
+
+      <div class="info-label">
+
+        DEVICE ID
+
+      </div>
+
+
+
+      <div class="info-value">
+
+        %DEVICE_ID%
+
+      </div>
+
+
+
+    </div>
+
+
+
+
+
+    <div class="info-row">
+
+
+
+      <div class="info-label">
+
+        SERIAL NUMBER
+
+      </div>
+
+
+
+      <div class="info-value">
+
+        %SERIAL%
+
+      </div>
+
+
+
+    </div>
+
+
+
+
+
+    <div class="info-row">
+
+
+
+      <div class="info-label">
+
+        HARDWARE REVISION
+
+      </div>
+
+
+
+      <div class="info-value">
+
+        %HW_REV%
+
+      </div>
+
+
+
+    </div>
+
+
+
+
+
+    <div class="info-row">
+
+
+
+      <div class="info-label">
+
+        WI-FI NETWORK
+
+      </div>
+
+
+
+      <div class="info-value">
+
+        %SSID%
+
+      </div>
+
+
+
+    </div>
+
+
+
+
+
+    <div class="info-row">
+
+
+
+      <div class="info-label">
+
+        DEVICE IP
+
+      </div>
+
+
+
+      <div class="info-value">
+
+        192.168.4.1
+
+      </div>
+
+
+
+    </div>
+
+
+
+
+
+    <div class="info-row">
+
+
+
+      <div class="info-label">
+
+        FIRMWARE
+
+      </div>
+
+
+
+      <div class="info-value">
+
+        %FW_VERSION%
+
+      </div>
+
+
+
+    </div>
+
+
+
+
+
+  </div>
+
+
+
+</div>
+
+
+
+
+
+
+
+<!-- ======================================================
+
+     FOOTER
+
+     ====================================================== -->
+
+
+
+<div class="footer">
+
+
+
+  FloSync - Smart Water Management
+
+
+
+  <br>
+
+
+
+  Device: %DEVICE_ID%
+
+
+
+</div>
+
+
+
+
+
+</div>
+
+
+
+
+
+<script>
+
+
+
+
+
+// ==========================================================
+
+// STATUS
+
+// ==========================================================
+
+
+
+let statusRequestInFlight = false;
+
+function getStatus()
+
+{
+
+  if (statusRequestInFlight) return;
+  statusRequestInFlight = true;
+
+  fetch('/api/status', { cache: 'no-store' })
+
+
+
+    .then(response => {
+
+
+
+      if (!response.ok)
+
+        throw new Error("Device unavailable");
+
+
+
+      return response.json();
+
+
+
+    })
+
+
+
+
+
+    .then(data => {
+
+
+
+
+
+      // ------------------------------
+
+      // Level
+
+      // ------------------------------
+
+
+
+      const level =
+
+        data.level;
+
+
+
+
+
+      if (level >= 0)
+
+      {
+
+
+
+        document.getElementById(
+
+          'level'
+
+        ).innerText =
+
+          level + "%";
+
+
+
+
+
+        document.getElementById(
+
+          'levelFill'
+
+        ).style.width =
+
+          Math.min(
+
+            100,
+
+            Math.max(0, level)
+
+          ) + "%";
+
+
+
+      }
+
+
+
+      else
+
+      {
+
+
+
+        document.getElementById(
+
+          'level'
+
+        ).innerText =
+
+          "---";
+
+
+
+
+
+        document.getElementById(
+
+          'levelFill'
+
+        ).style.width =
+
+          "0%";
+
+
+
+      }
+
+
+
+
+
+      // ------------------------------
+
+      // Distance
+
+      // ------------------------------
+
+
+
+      document.getElementById(
+
+        'distance'
+
+      ).innerText =
+
+
+
+        data.distance >= 0
+
+
+
+        ? "Sensor distance: "
+
+          + data.distance.toFixed(1)
+
+          + " cm"
+
+
+
+        : "Sensor unavailable";
+
+
+
+
+
+      // ------------------------------
+
+      // Mode
+
+      // ------------------------------
+
+
+
+      const modeElement =
+
+        document.getElementById('mode');
+
+
+
+
+
+      modeElement.innerText =
+
+        data.mode;
+
+
+
+
+
+      // ------------------------------
+
+      // Pump
+
+      // ------------------------------
+
+
+
+      const pumpElement =
+
+        document.getElementById('pump');
+
+
+
+
+
+      pumpElement.innerText =
+
+        data.pump
+
+          ? "ON"
+
+          : "OFF";
+
+
+
+
+
+      // ------------------------------
+
+      // Connection
+
+      // ------------------------------
+
+
+
+      document.getElementById(
+
+        'connectionDot'
+
+      ).className =
+
+        "dot online";
+
+
+
+
+
+      document.getElementById(
+
+        'connectionText'
+
+      ).innerText =
+
+        "Connected";
+
+
+
+
+
+      // ------------------------------
+
+      // Last update
+
+      // ------------------------------
+
+
+
+      const now =
+
+        new Date();
+
+
+
+
+
+      document.getElementById(
+
+        'lastUpdate'
+
+      ).innerText =
+
+
+
+        "Updated "
+
+        + now.toLocaleTimeString();
+
+
+
+    })
+
+
+
+
+
+    .catch(error => {
+
+
+
+
+
+      document.getElementById(
+
+        'connectionDot'
+
+      ).className =
+
+        "dot";
+
+
+
+
+
+      document.getElementById(
+
+        'connectionText'
+
+      ).innerText =
+
+        "Disconnected";
+
+
+
+
+
+      document.getElementById(
+
+        'lastUpdate'
+
+      ).innerText =
+
+        "Connection lost";
+
+
+
+
+
+    })
+    .finally(() => { statusRequestInFlight = false; });
+
+}
+
+
+
+
+
+// ==========================================================
+
+// MANUAL ON
+
+// ==========================================================
+
+
+
+function manualOn()
+
+{
+
+
+
+  fetch('/api/manualOn')
+
+
+
+    .then(response => response.text())
+
+
+
+    .then(result => {
+
+
+
+      getStatus();
+
+
+
+    });
+
+
+
+}
+
+
+
+
+
+// ==========================================================
+
+// MANUAL OFF
+
+// ==========================================================
+
+
+
+function manualOff()
+
+{
+
+
+
+  fetch('/api/manualOff')
+
+
+
+    .then(response => response.text())
+
+
+
+    .then(result => {
+
+
+
+      getStatus();
+
+
+
+    });
+
+
+
+}
+
+
+
+
+
+// ==========================================================
+
+// AUTO
+
+// ==========================================================
+
+
+
+function autoMode()
+
+{
+
+
+
+  fetch('/api/auto')
+
+
+
+    .then(response => response.text())
+
+
+
+    .then(result => {
+
+
+
+      getStatus();
+
+
+
+    });
+
+
+
+}
+
+
+
+
+
+// ==========================================================
+
+// CLEAR FAULT
+
+// ==========================================================
+
+
+
+function clearFault()
+
+{
+
+
+
+  fetch('/api/clearFault')
+
+
+
+    .then(response => response.text())
+
+
+
+    .then(result => {
+
+
+
+      getStatus();
+
+
+
+    });
+
+
+
+}
+
+
+
+
+
+// ==========================================================
+
+// SAVE SETTINGS
+
+// ==========================================================
+
+
+
+function saveSettings()
+
+{
+
+
+
+  const bottom =
+
+    document.getElementById(
+
+      'bottom'
+
+    ).value;
+
+
+
+
+
+  const usable =
+
+    document.getElementById(
+
+      'usable'
+
+    ).value;
+
+
+
+
+
+  const onLevel =
+
+    document.getElementById(
+
+      'onLevel'
+
+    ).value;
+
+
+
+
+
+  const offLevel =
+
+    document.getElementById(
+
+      'offLevel'
+
+    ).value;
+
+
+
+
+
+  const body =
+
+
+
+    "bottom=" +
+
+    encodeURIComponent(bottom) +
+
+
+
+    "&usable=" +
+
+    encodeURIComponent(usable) +
+
+
+
+    "&onLevel=" +
+
+    encodeURIComponent(onLevel) +
+
+
+
+    "&offLevel=" +
+
+    encodeURIComponent(offLevel);
+
+
+
+
+
+  document.getElementById(
+
+    'saveResult'
+
+  ).innerText =
+
+    "Saving...";
+
+
+
+
+
+  fetch(
+
+    '/api/settings',
+
+    {
+
+
+
+      method: 'POST',
+
+
+
+      headers:
+
+      {
+
+        'Content-Type':
+
+          'application/x-www-form-urlencoded'
+
+      },
+
+
+
+      body: body
+
+
+
+    }
+
+
+
+  )
+
+
+
+
+
+  .then(response => {
+
+
+
+    if (!response.ok)
+
+    {
+
+
+
+      return response.text()
+
+        .then(text => {
+
+
+
+          throw new Error(text);
+
+
+
+        });
+
+
+
+    }
+
+
+
+    return response.text();
+
+
+
+  })
+
+
+
+
+
+  .then(result => {
+
+
+
+    document.getElementById(
+
+      'saveResult'
+
+    ).innerText =
+
+      result;
+
+
+
+
+
+    setTimeout(
+
+      () => {
+
+
+
+        location.reload();
+
+
+
+      },
+
+      500
+
+    );
+
+
+
+  })
+
+
+
+
+
+  .catch(error => {
+
+
+
+    document.getElementById(
+
+      'saveResult'
+
+    ).innerText =
+
+      "SAVE FAILED: " +
+
+      error.message;
+
+
+
+  });
+
+
+
+}
+
+
+
+
+
+// ==========================================================
+
+// INITIAL STATUS
+
+// ==========================================================
+
+
+
+getStatus();
+
+
+
+
+
+// ==========================================================
+
+// LIVE STATUS
+
+//
+
+// IMPORTANT:
+
+// Never modify configuration inputs here.
+
+// ==========================================================
+
+
+
+setInterval(
+
+  getStatus,
+
+  2000
+
+);
+
+
+
+
+
+</script>
+
+
+
+</body>
+
+
+
+</html>
+
+
+
+)rawliteral";
+
+
+
+
+
+// ==========================================================
+
+// ROOT PAGE
+
+// ==========================================================
+
+
+
+// ==========================================================
+
+// ROOT PAGE
+
+// ==========================================================
+
+
+
+String templateProcessor(const String& var)
+{
+  if (var == "DEVICE_ID") return String(deviceData.factory.deviceId);
+  if (var == "SERIAL") return String(deviceData.factory.serialNumber);
+  if (var == "HW_REV") return String(deviceData.factory.hardwareRevision);
+  if (var == "SSID") return String(deviceData.factory.apSsid);
+  if (var == "FW_VERSION") return String("1.0");
+  if (var == "BOTTOM") return String(SENSOR_TO_BOTTOM_CM, 1);
+  if (var == "USABLE") return String(TANK_USABLE_HEIGHT_CM, 1);
+  if (var == "ONLEVEL") return String(PUMP_ON_LEVEL, 1);
+  if (var == "OFFLEVEL") return String(PUMP_OFF_LEVEL, 1);
+  return String();
+}
+
+void handleRoot()
+{
+  // ESP8266WebServer 3.1.2's send_P() overload accepts a content length,
+  // not a template callback. Stream the PROGMEM page in small chunks and
+  // substitute only recognized %TOKEN% placeholders, avoiding a full-page
+  // String allocation on the ESP8266 heap.
+  server.sendHeader("Cache-Control", "no-store");
+  server.sendHeader("Pragma", "no-cache");
+  server.setContentLength(CONTENT_LENGTH_UNKNOWN);
+  server.send(200, "text/html; charset=utf-8", "");
+
+  String chunk;
+  chunk.reserve(256);
+  const size_t pageLength = sizeof(MAIN_PAGE) - 1;
+  size_t i = 0;
+
+  while (i < pageLength)
+  {
+    char c = (char)pgm_read_byte(MAIN_PAGE + i);
+
+    if (c == '%')
+    {
+      // Template names are short. Only treat a pair of percent signs as a
+      // placeholder if its contents exactly match a known token; CSS/JS
+      // percentage signs and other literal text are emitted unchanged.
+      char token[25];
+      size_t tokenLength = 0;
+      size_t j = i + 1;
+      while (j < pageLength && tokenLength < sizeof(token) - 1)
+      {
+        char t = (char)pgm_read_byte(MAIN_PAGE + j);
+        if (t == '%') break;
+        if (t == '\n' || t == '\r') break;
+        token[tokenLength++] = t;
+        ++j;
+      }
+      token[tokenLength] = '\0';
+
+      if (j < pageLength && (char)pgm_read_byte(MAIN_PAGE + j) == '%' && tokenLength > 0)
+      {
+        String value = templateProcessor(String(token));
+        bool known = (String(token) == "DEVICE_ID" || String(token) == "SERIAL" ||
+                      String(token) == "HW_REV" || String(token) == "SSID" ||
+                      String(token) == "FW_VERSION" || String(token) == "BOTTOM" ||
+                      String(token) == "USABLE" || String(token) == "ONLEVEL" ||
+                      String(token) == "OFFLEVEL");
+        if (known)
+        {
+          if (chunk.length())
+          {
+            server.sendContent(chunk);
+            chunk = "";
+          }
+          if (value.length()) server.sendContent(value);
+          i = j + 1;
+          continue;
+        }
+      }
+    }
+
+    chunk += c;
+    ++i;
+    if (chunk.length() >= 240)
+    {
+      server.sendContent(chunk);
+      chunk = "";
+    }
+  }
+
+  if (chunk.length()) server.sendContent(chunk);
+  server.sendContent("");
+}
+
+
+// ==========================================================
+
+// 404
+
+// ==========================================================
+
+
+
+void handleNotFound()
+
+{
+
+  server.send(
+
+    404,
+
+    "text/plain",
+
+    "Not found"
+
+  );
+
+}
+
+
+
+
+
+// ==========================================================
+
+
+
+
+
+// ==========================================================
+
+// WEB HANDLER IMPLEMENTATIONS
+
+// ==========================================================
+
+
+
+void handleStatus()
+
+{
+
+
+
+  String json = "{";
+
+
+
+
+
+  // Mode
+
+
+
+  json += "\"mode\":\"";
+
+
+
+  json += modeToString();
+
+
+
+  json += "\",";
+
+
+
+
+
+  // Pump
+
+
+
+  json += "\"pump\":";
+
+
+
+  json +=
+
+    pumpRunning
+
+      ? "true"
+
+      : "false";
+
+
+
+  json += ",";
+
+
+
+
+
+  // Level
+
+
+
+  json += "\"level\":";
+
+
+
+  json += currentLevel;
+
+
+
+  json += ",";
+
+
+
+
+
+  // Distance
+
+
+
+  json += "\"distance\":";
+
+
+
+  json += filteredDistance;
+
+
+
+  json += ",";
+
+
+
+
+
+  // Fault
+
+
+
+  json += "\"fault\":";
+
+
+
+  json +=
+
+    currentMode == MODE_FAULT
+
+      ? "true"
+
+      : "false";
+
+
+
+
+
+  json += "}";
+
+
+
+
+
+  server.send(
+
+    200,
+
+    "application/json",
+
+    json
+
+  );
+
+
+
+}
+
+
+
+void handleManualOn()
+
+{
+
+  if (
+
+    currentMode == MODE_FAULT
+
+  )
+
+  {
+
+    server.send(
+
+      400,
+
+      "text/plain",
+
+      "FAULT - clear fault first"
+
+    );
+
+
+
+    return;
+
+  }
+
+
+
+
+
+  if (
+
+    currentLevel < 0
+
+  )
+
+  {
+
+    server.send(
+
+      400,
+
+      "text/plain",
+
+      "No valid sensor reading"
+
+    );
+
+
+
+    return;
+
+  }
+
+
+
+
+
+  if (
+
+    currentLevel >= 99
+
+  )
+
+  {
+
+    server.send(
+
+      400,
+
+      "text/plain",
+
+      "High level safety cutoff"
+
+    );
+
+
+
+    return;
+
+  }
+
+
+
+
+
+  currentMode =
+
+    MODE_MANUAL;
+
+
+
+
+
+  if (
+
+    pumpOn(true)
+
+  )
+
+  {
+
+    savePersistentData();
+
+
+
+
+
+    server.send(
+
+      200,
+
+      "text/plain",
+
+      "Manual ON"
+
+    );
+
+  }
+
+  else
+
+  {
+
+    server.send(
+
+      400,
+
+      "text/plain",
+
+      "Pump ON blocked"
+
+    );
+
+  }
+
+}
+
+
+
+void handleManualOff()
+
+{
+
+  currentMode =
+
+    MODE_MANUAL;
+
+
+
+
+
+  pumpOff();
+
+
+
+
+
+  savePersistentData();
+
+
+
+
+
+  server.send(
+
+    200,
+
+    "text/plain",
+
+    "Manual OFF"
+
+  );
+
+}
+
+
+
+void handleAuto()
+
+{
+
+  autoButtonOffOverride = false;
+
+
+
+  if (
+
+    currentMode == MODE_FAULT
+
+  )
+
+  {
+
+    server.send(
+
+      400,
+
+      "text/plain",
+
+      "FAULT - clear fault first"
+
+    );
+
+
+
+    return;
+
+  }
+
+
+
+
+
+  currentMode =
+
+    MODE_AUTO;
+
+
+
+
+
+  savePersistentData();
+
+
+
+
+
+  processPumpControl();
+
+
+
+
+
+  server.send(
+
+    200,
+
+    "text/plain",
+
+    "AUTO mode"
+
+  );
+
+}
+
+
+
+void handleClearFault()
+
+{
+
+  if (
+
+    currentMode != MODE_FAULT
+
+  )
+
+  {
+
+    server.send(
+
+      200,
+
+      "text/plain",
+
+      "No fault"
+
+    );
+
+
+
+    return;
+
+  }
+
+
+
+
+
+  if (
+
+    currentLevel < 0
+
+  )
+
+  {
+
+    server.send(
+
+      400,
+
+      "text/plain",
+
+      "Sensor still invalid"
+
+    );
+
+
+
+    return;
+
+  }
+
+
+
+
+
+  invalidSensorReadings = 0;
+
+
+
+
+
+  currentMode =
+
+    MODE_AUTO;
+
+
+
+
+
+  pumpOff();
+
+
+
+
+
+  savePersistentData();
+
+
+
+
+
+  server.send(
+
+    200,
+
+    "text/plain",
+
+    "Fault cleared - AUTO"
+
+  );
+
+}
+
+
+
+void handleSettings()
+
+{
+
+  Serial.println();
+
+  Serial.println(
+
+    "[SETTINGS] Save request"
+
+  );
+
+
+
+
+
+  // --------------------------------------------------------
+
+  // Check parameters
+
+  // --------------------------------------------------------
+
+
+
+  if (
+
+    !server.hasArg("bottom") ||
+
+    !server.hasArg("usable") ||
+
+    !server.hasArg("onLevel") ||
+
+    !server.hasArg("offLevel")
+
+  )
+
+  {
+
+    Serial.println(
+
+      "[SETTINGS] Missing parameters"
+
+    );
+
+
+
+
+
+    server.send(
+
+      400,
+
+      "text/plain",
+
+      "Missing settings"
+
+    );
+
+
+
+    return;
+
+  }
+
+
+
+
+
+  // --------------------------------------------------------
+
+  // Read values
+
+  // --------------------------------------------------------
+
+
+
+  float bottom =
+
+    server.arg(
+
+      "bottom"
+
+    ).toFloat();
+
+
+
+
+
+  float usable =
+
+    server.arg(
+
+      "usable"
+
+    ).toFloat();
+
+
+
+
+
+  float onLevel =
+
+    server.arg(
+
+      "onLevel"
+
+    ).toFloat();
+
+
+
+
+
+  float offLevel =
+
+    server.arg(
+
+      "offLevel"
+
+    ).toFloat();
+
+
+
+
+
+  Serial.print(
+
+    "Bottom: "
+
+  );
+
+
+
+  Serial.println(
+
+    bottom,
+
+    2
+
+  );
+
+
+
+
+
+  Serial.print(
+
+    "Usable: "
+
+  );
+
+
+
+  Serial.println(
+
+    usable,
+
+    2
+
+  );
+
+
+
+
+
+  Serial.print(
+
+    "ON: "
+
+  );
+
+
+
+  Serial.println(
+
+    onLevel,
+
+    2
+
+  );
+
+
+
+
+
+  Serial.print(
+
+    "OFF: "
+
+  );
+
+
+
+  Serial.println(
+
+    offLevel,
+
+    2
+
+  );
+
+
+
+
+
+  // --------------------------------------------------------
+
+  // Validation
+
+  // --------------------------------------------------------
+
+
+
+  if (
+
+    bottom <= 0 ||
+
+    bottom > 1000
+
+  )
+
+  {
+
+    server.send(
+
+      400,
+
+      "text/plain",
+
+      "Invalid bottom distance"
+
+    );
+
+
+
+    return;
+
+  }
+
+
+
+
+
+  if (
+
+    usable <= 0 ||
+
+    usable > 1000
+
+  )
+
+  {
+
+    server.send(
+
+      400,
+
+      "text/plain",
+
+      "Invalid usable height"
+
+    );
+
+
+
+    return;
+
+  }
+
+
+
+
+
+  if (
+
+    onLevel < 0 ||
+
+    onLevel > 100
+
+  )
+
+  {
+
+    server.send(
+
+      400,
+
+      "text/plain",
+
+      "Invalid ON level"
+
+    );
+
+
+
+    return;
+
+  }
+
+
+
+
+
+  if (
+
+    offLevel < 0 ||
+
+    offLevel > 100
+
+  )
+
+  {
+
+    server.send(
+
+      400,
+
+      "text/plain",
+
+      "Invalid OFF level"
+
+    );
+
+
+
+    return;
+
+  }
+
+
+
+
+
+  if (
+
+    onLevel >= offLevel
+
+  )
+
+  {
+
+    server.send(
+
+      400,
+
+      "text/plain",
+
+      "ON level must be lower than OFF level"
+
+    );
+
+
+
+    return;
+
+  }
+
+
+
+
+
+  // --------------------------------------------------------
+
+  // Apply
+
+  // --------------------------------------------------------
+
+
+
+  SENSOR_TO_BOTTOM_CM =
+
+    bottom;
+
+
+
+  TANK_USABLE_HEIGHT_CM =
+
+    usable;
+
+
+
+  PUMP_ON_LEVEL =
+
+    onLevel;
+
+
+
+  PUMP_OFF_LEVEL =
+
+    offLevel;
+
+
+
+
+
+  // Reset filter because geometry changed.
+  distanceFilterInitialized = false;
+  filteredDistance = -1.0f;
+  distanceHistoryIndex = 0;
+
+
+
+  invalidSensorReadings = 0;
+
+
+
+
+
+  // --------------------------------------------------------
+
+  // SAVE TO EEPROM
+
+  // --------------------------------------------------------
+
+
+
+  savePersistentData();
+
+
+
+
+
+  // --------------------------------------------------------
+
+  // Verify EEPROM immediately
+
+  // --------------------------------------------------------
+
+
+
+  FloSyncEEPROM verify;
+
+
+
+  EEPROM.get(0, verify);
+
+
+
+  bool verified =
+
+    verify.factory.magic == FLOSYNC_MAGIC &&
+
+    verify.factory.version == FLOSYNC_CONFIG_VERSION &&
+
+    verify.user.magic == FLOSYNC_MAGIC &&
+
+    verify.user.version == FLOSYNC_CONFIG_VERSION &&
+
+    fabs(verify.user.sensorToBottom - bottom) < 0.01 &&
+
+    fabs(verify.user.usableHeight - usable) < 0.01 &&
+
+    fabs(verify.user.pumpOnLevel - onLevel) < 0.01 &&
+
+    fabs(verify.user.pumpOffLevel - offLevel) < 0.01;
+
+
+
+
+
+  if (!verified)
+
+  {
+
+    Serial.println(
+
+      "[SETTINGS] EEPROM VERIFY FAILED"
+
+    );
+
+
+
+
+
+    server.send(
+
+      500,
+
+      "text/plain",
+
+      "EEPROM verification failed"
+
+    );
+
+
+
+    return;
+
+  }
+
+
+
+
+
+  Serial.println(
+
+    "[SETTINGS] SAVED + VERIFIED"
+
+  );
+
+
+
+
+
+  server.send(
+
+    200,
+
+    "text/plain",
+
+    "Settings saved successfully"
+
+  );
+
+}
+
+
+
+// WEB HANDLER FORWARD DECLARATIONS
+
+// ==========================================================
+
+
+
+void handleStatus();
+
+void handleManualOn();
+
+void handleManualOff();
+
+void handleAuto();
+
+void handleClearFault();
+
+void handleSettings();
+
+
+
+
+
+// ==========================================================
+
+// WEB SERVER
+
+// ==========================================================
+
+
+
+void setupWebServer()
+
+{
+
+  server.on(
+
+    "/",
+
+    HTTP_GET,
+
+    handleRoot
+
+  );
+
+
+
+
+
+  server.on(
+
+    "/api/status",
+
+    HTTP_GET,
+
+    handleStatus
+
+  );
+
+
+
+
+
+  server.on(
+
+    "/api/manualOn",
+
+    HTTP_GET,
+
+    handleManualOn
+
+  );
+
+
+
+
+
+  server.on(
+
+    "/api/manualOff",
+
+    HTTP_GET,
+
+    handleManualOff
+
+  );
+
+
+
+
+
+  server.on(
+
+    "/api/auto",
+
+    HTTP_GET,
+
+    handleAuto
+
+  );
+
+
+
+
+
+  server.on(
+
+    "/api/clearFault",
+
+    HTTP_GET,
+
+    handleClearFault
+
+  );
+
+
+
+
+
+  server.on(
+
+    "/api/settings",
+
+    HTTP_POST,
+
+    handleSettings
+
+  );
+
+
+
+
+
+  server.onNotFound(
+
+    handleNotFound
+
+  );
+
+
+
+
+
+  server.begin();
+
+  webServerReady = true;
+
+
+
+  Serial.println(
+
+    "[WEB] Server started"
+
+  );
+
+}
+
+
+
+
+
+// ==========================================================
+
+// ACCESS POINT SETUP
+
+// ==========================================================
+
+
+
+void setupWiFi()
+{
+  if (!provisioningValid)
+  {
+    Serial.println("[AP] Not started - device is not provisioned.");
+    return;
+  }
+
+  Serial.println("[AP] Starting Wi-Fi radio...");
+
+  // Fully reset the AP state before creating it.
+  WiFi.persistent(false);
+  WiFi.setSleepMode(WIFI_NONE_SLEEP);
+  WiFi.disconnect(true);
+  delay(100);
+  WiFi.mode(WIFI_OFF);
+  delay(200);
+  WiFi.mode(WIFI_AP);
+  delay(300);
+
+  size_t ssidLength = strlen(deviceData.factory.apSsid);
+  size_t passwordLength = strlen(deviceData.factory.apPassword);
+
+  Serial.print("[AP] SSID length: ");
+  Serial.println(ssidLength);
+  Serial.print("[AP] Password length: ");
+  Serial.println(passwordLength);
+
+  if (ssidLength == 0 || ssidLength > 32)
+  {
+    Serial.println("[AP] ERROR: Invalid SSID length");
+    return;
+  }
+
+  if (passwordLength < 8 || passwordLength > 63)
+  {
+    Serial.println("[AP] ERROR: Invalid WPA2 password length");
+    return;
+  }
+
+  IPAddress localIP(192, 168, 4, 1);
+  IPAddress gateway(192, 168, 4, 1);
+  IPAddress subnet(255, 255, 255, 0);
+
+  if (!WiFi.softAPConfig(localIP, gateway, subnet))
+  {
+    Serial.println("[AP] ERROR: softAPConfig failed");
+    return;
+  }
+
+  // Fixed 2.4 GHz channel, visible SSID, up to 8 clients.
+  bool result = WiFi.softAP(
+    deviceData.factory.apSsid,
+    deviceData.factory.apPassword,
+    6,
+    false,
+    8
+  );
+
+  if (!result)
+  {
+    Serial.println("[AP] ERROR: Failed to start AP");
+    return;
+  }
+
+  delay(300);
+
+  Serial.println("[AP] FloSync AP started");
+  Serial.print("[AP] SSID: ");
+  Serial.println(deviceData.factory.apSsid);
+  Serial.print("[AP] IP: ");
+  Serial.println(WiFi.softAPIP());
+  Serial.print("[AP] Channel: ");
+  Serial.println(WiFi.channel());
+  Serial.print("[AP] MAC: ");
+  Serial.println(WiFi.softAPmacAddress());
+  Serial.println("[AP] Max clients: 8");
+  Serial.println("[AP] Security: WPA2-PSK");
+}
+
+// ==========================================================
+// ==================================
+
+// Hardware confirmed working:
+
+//   RED   = D0
+
+//   GREEN = D3
+
+//   BLUE  = D4
+
+//
+
+// This implementation deliberately uses DIGITAL OUTPUTS rather
+
+// than analogWrite(). The RGB hardware test confirmed the three
+
+// individual colors work, so this removes PWM as a variable.
+
+//
+
+// No delay() is used.
+
+// ==========================================================
+
+
+
+#define RGB_OFF    0
+
+#define RGB_RED    1
+
+#define RGB_GREEN  2
+
+#define RGB_BLUE   3
+
+
+
+bool rgbInitialized = false;
+
+bool rgbStartupActive = false;
+
+unsigned long rgbStartupStartedAt = 0;
+
+
+
+void setRGBDigital(uint8_t color)
+
+{
+
+  digitalWrite(RGB_R_PIN, color == RGB_RED ? HIGH : LOW);
+
+  digitalWrite(RGB_G_PIN, color == RGB_GREEN ? HIGH : LOW);
+
+  digitalWrite(RGB_B_PIN, color == RGB_BLUE ? HIGH : LOW);
+
+}
+
+
+
+
+
+unsigned long rgbLastBlink = 0;
+
+bool rgbBlinkState = false;
+
+
+
+void rgbOff()
+
+{
+
+  digitalWrite(RGB_R_PIN, LOW);
+
+  digitalWrite(RGB_G_PIN, LOW);
+
+  digitalWrite(RGB_B_PIN, LOW);
+
+}
+
+
+
+void rgbSet(uint8_t color)
+
+{
+
+  digitalWrite(RGB_R_PIN, LOW);
+
+  digitalWrite(RGB_G_PIN, LOW);
+
+  digitalWrite(RGB_B_PIN, LOW);
+
+
+
+  if (color == RGB_RED)   digitalWrite(RGB_R_PIN, HIGH);
+
+  if (color == RGB_GREEN) digitalWrite(RGB_G_PIN, HIGH);
+
+  if (color == RGB_BLUE)  digitalWrite(RGB_B_PIN, HIGH);
+
+}
+
+
+
+uint8_t rgbLevelColor()
+
+{
+
+  if (currentLevel < 30) return RGB_RED;
+
+  if (currentLevel < 90) return RGB_GREEN;
+
+  return RGB_BLUE;
+
+}
+
+
+
+void updateRGB()
+
+{
+
+  // No reading yet -> red.
+
+  if (currentLevel < 0)
+
+  {
+
+    rgbSet(RGB_RED);
+
+    return;
+
+  }
+
+
+
+  // Sensor fault -> slow red blink.
+
+  if (sensorFault)
+
+  {
+
+    if (millis() - rgbLastBlink >= 500)
+
+    {
+
+      rgbLastBlink = millis();
+
+      rgbBlinkState = !rgbBlinkState;
+
+      if (rgbBlinkState) rgbSet(RGB_RED);
+
+      else rgbOff();
+
+    }
+
+    return;
+
+  }
+
+
+
+  // Pump OFF -> solid level colour.
+
+  if (!pumpRunning)
+
+  {
+
+    rgbSet(rgbLevelColor());
+
+    return;
+
+  }
+
+
+
+  // Pump ON (AUTO or push-button MANUAL) -> slow blink.
+
+  if (millis() - rgbLastBlink >= 1000)
+
+  {
+
+    rgbLastBlink = millis();
+
+    rgbBlinkState = !rgbBlinkState;
+
+
+
+    if (rgbBlinkState) rgbSet(rgbLevelColor());
+
+    else rgbOff();
+
+  }
+
+}
+
+
+
+void setRGBColor(uint8_t color)
+
+{
+
+  setRGBDigital(color);
+
+}
+
+
+
+void rgbStartAnimation()
+
+{
+
+  rgbStartupStartedAt = millis();
+
+  rgbStartupActive = true;
+
+  rgbInitialized = true;
+
+}
+
+
+
+bool updateRGBStartup()
+
+{
+
+  if (!rgbStartupActive)
+
+    return false;
+
+
+
+  unsigned long t = millis() - rgbStartupStartedAt;
+
+
+
+  if (t < 300)
+
+  {
+
+    setRGBColor(RGB_RED);
+
+    return true;
+
+  }
+
+
+
+  if (t < 600)
+
+  {
+
+    setRGBColor(RGB_GREEN);
+
+    return true;
+
+  }
+
+
+
+  if (t < 900)
+
+  {
+
+    setRGBColor(RGB_BLUE);
+
+    return true;
+
+  }
+
+
+
+  rgbStartupActive = false;
+
+  rgbOff();
+
+  return false;
+
+}
+
+
+
+uint8_t getRGBColorForLevel(int level)
+
+{
+
+  if (level < 30)
+
+    return RGB_RED;
+
+
+
+  if (level < 90)
+
+    return RGB_GREEN;
+
+
+
+  return RGB_BLUE;
+
+}
+
+
+
+
+
+
+
+// ==========================================================
+
+// SETUP
+
+// ==========================================================
+
+
+
+void setup()
+
+{
+
+  Serial.begin(115200);
+
+
+
+  Serial.println();
+
+  Serial.println();
+
+  Serial.println("================================");
+
+  Serial.println("           FloSync");
+
+  Serial.println("================================");
+
+
+
+  // --------------------------------------------------------
+
+  // GPIO
+
+  // --------------------------------------------------------
+
+  pinMode(TRIG_PIN, OUTPUT);
+
+  pinMode(ECHO_PIN, INPUT);
+
+
+
+  pinMode(RELAY_PIN, OUTPUT);
+  pinMode(RELAY2_PIN, OUTPUT);
+
+  // Both active-low relay inputs idle HIGH; never press either button at boot.
+  digitalWrite(RELAY_PIN, HIGH);
+  digitalWrite(RELAY2_PIN, HIGH);
+
+
+
+  pinMode(BUTTON_PIN, INPUT_PULLUP);
+
+
+
+  // --------------------------------------------------------
+
+  // RGB
+
+  // --------------------------------------------------------
+
+  pinMode(RGB_R_PIN, OUTPUT);
+
+  pinMode(RGB_G_PIN, OUTPUT);
+
+  pinMode(RGB_B_PIN, OUTPUT);
+
+  rgbOff();
+
+
+
+  setRGBDigital(RGB_RED); // visible startup status
+
+
+
+  // --------------------------------------------------------
+
+  // FORCE RELAYS OFF AT BOOT
+
+  // --------------------------------------------------------
+
+  digitalWrite(RELAY_PIN, HIGH);
+  digitalWrite(RELAY2_PIN, HIGH);
+  activeRelayPulsePin = -1;
+  pumpRunning = false;
+
+
+
+  // --------------------------------------------------------
+
+  // BUTTON
+
+  // --------------------------------------------------------
+
+  // Button is polled in loop() for reliable simultaneous operation.
+
+  buttonLastReading = digitalRead(BUTTON_PIN);
+
+  buttonStableState = buttonLastReading;
+
+  buttonStateChangedAt = millis();
+
+
+
+  // --------------------------------------------------------
+
+  // EEPROM
+
+  // --------------------------------------------------------
+
+  EEPROM.begin(FLOSYNC_EEPROM_SIZE);
+
+
+
+  if (!loadPersistentData())
+
+  {
+
+    digitalWrite(RELAY_PIN, HIGH);
+    digitalWrite(RELAY2_PIN, HIGH);
+    activeRelayPulsePin = -1;
+    pumpRunning = false;
+
+
+
+    Serial.println("[SYSTEM] HALTED - PROVISIONING REQUIRED");
+
+    return;
+
+  }
+
+
+
+  // Always physically OFF during startup.
+
+  setRelay(false);
+
+  pumpRunning = false;
+
+
+
+  // --------------------------------------------------------
+
+  // SENSOR
+
+  // --------------------------------------------------------
+
+  lastSensorRead = millis();
+
+
+
+  // --------------------------------------------------------
+
+  // CONTROLLER IS READY BEFORE NETWORK UI
+
+  // --------------------------------------------------------
+
+  systemReady = true;
+
+
+
+  // Start RGB startup animation without blocking the controller.
+
+Serial.println("[SYSTEM] Controller READY");
+
+  Serial.println("[SYSTEM] AUTO/manual operation does NOT require Wi-Fi");
+
+
+
+  // --------------------------------------------------------
+
+  // AP
+
+  // --------------------------------------------------------
+
+  setupWiFi();
+
+
+
+  // --------------------------------------------------------
+
+  // WEB
+
+  // --------------------------------------------------------
+
+  setupWebServer();
+
+
+
+  Serial.println("[SYSTEM] Web UI available at 192.168.4.1");
+
+}
+
+
+
+// ==========================================================
+
+// LOOP
+
+// ==========================================================
+
+
+
+void loop()
+
+{
+
+  // Finish any 500 ms relay pulse without blocking the controller.
+  serviceRelayPulses();
+
+  // ========================================================
+
+  // WEB
+
+  // ========================================================
+
+  // Service HTTP frequently so the UI remains responsive.
+
+  if (webServerReady)
+
+    server.handleClient();
+
+
+
+  // ========================================================
+
+  // SENSOR
+
+  // ========================================================
+
+  if (millis() - lastSensorRead >= SENSOR_INTERVAL_MS)
+
+  {
+
+    lastSensorRead = millis();
+
+    processSensor();
+
+  }
+
+
+
+  // ========================================================
+
+  // POWER RESTORE
+
+  // ========================================================
+
+  processPowerRestore();
+
+
+
+  // ========================================================
+
+  // PHYSICAL BUTTON
+
+  // ========================================================
+
+  processButton();
+
+
+
+  // ========================================================
+
+  // AUTO / MANUAL
+
+  // ========================================================
+
+  processPumpControl();
+
+
+
+  // ========================================================
+
+  // RGB STATUS
+
+  // ========================================================
+
+  updateRGB();
+
+
+
+  yield();
+
+}

@@ -1,0 +1,137 @@
+#ifndef FLOSYNC_CONFIG_H
+#define FLOSYNC_CONFIG_H
+
+#include <Arduino.h>
+
+// ==========================================================
+// EEPROM SETTINGS
+// ==========================================================
+
+#define FLOSYNC_EEPROM_SIZE 1024
+#define FLOSYNC_MAGIC 0x46534C31UL
+#define FLOSYNC_CONFIG_VERSION 2
+
+// ==========================================================
+// FACTORY DATA (Permanent identity — layout unchanged from v1)
+// ==========================================================
+
+struct FactoryData
+{
+  uint32_t magic;
+  uint16_t version;
+
+  // Unique FloSync device identifier (e.g., FS-26-000184)
+  char deviceId[24];
+
+  // Manufacturing serial number — also used as Firebase node /devices/<serialNumber>
+  char serialNumber[24];
+
+  // Unique fallback WiFi AP name (e.g., FloSync-000184)
+  char apSsid[33];
+
+  // Unique fallback WiFi AP password
+  char apPassword[65];
+
+  // Local web settings PIN
+  char devicePin[16];
+
+  // Hardware revision
+  char hardwareRevision[12];
+
+  // Reserved for future factory fields
+  uint8_t reserved[16];
+};
+
+// ==========================================================
+// USER CONFIGURATION (Synced with Android App & Local Web UI)
+// ==========================================================
+
+struct UserConfig
+{
+  uint32_t magic;
+  uint16_t version;
+
+  // Standardized tank geometry
+  float sensorToBottom;
+  float usableHeight;
+  uint16_t tankCapacityLiters;
+
+  // Auto-mode thresholds (%)
+  float pumpOnLevel;
+  float pumpOffLevel;
+
+  // Configurable Dry Run Protection (Stop -> Cooldown -> 1x Auto-Retry -> Fault Lock)
+  bool dryRunEnabled;
+  uint16_t dryRunTimeoutSec;
+  uint8_t dryRunMinRisePct;
+  uint16_t dryRunRetryCooldownSec;
+
+  // Reserved
+  uint8_t reserved[16];
+};
+
+// ==========================================================
+// HOME WI-FI CREDENTIALS (STA-First + Offline AP Fallback)
+// ==========================================================
+
+struct WiFiConfig
+{
+  uint32_t magic;
+  uint16_t version;
+
+  char staSsid[33];
+  char staPassword[65];
+
+  uint8_t reserved[16];
+};
+
+// ==========================================================
+// RUNTIME DATA (Persisted across reboots / power outages)
+// ==========================================================
+
+struct RuntimeData
+{
+  uint32_t magic;
+  uint16_t version;
+
+  bool lastPumpRunning;
+  uint8_t lastMode; // 0 = AUTO, 1 = MANUAL
+
+  uint32_t totalPumpStarts;
+  uint32_t totalPumpRuntimeSeconds;
+  uint32_t lastRunDurationSec;
+
+  uint8_t reserved[16];
+};
+
+// ==========================================================
+// COMPLETE EEPROM LAYOUT (v2)
+// ==========================================================
+
+struct FloSyncEEPROM
+{
+  FactoryData factory;
+  UserConfig user;
+  WiFiConfig wifi;
+  RuntimeData runtime;
+};
+
+// ==========================================================
+// DEFAULT CALIBRATION & DRY RUN PROTECTION VALUES
+// ==========================================================
+
+#define DEFAULT_SENSOR_TO_BOTTOM_CM     100.0f
+#define DEFAULT_USABLE_HEIGHT_CM        90.0f
+#define DEFAULT_TANK_CAPACITY_LITERS    1000
+
+#define DEFAULT_PUMP_ON_LEVEL           30.0f
+#define DEFAULT_PUMP_OFF_LEVEL          90.0f
+
+#define DEFAULT_DRY_RUN_ENABLED         true
+#define DEFAULT_DRY_RUN_TIMEOUT_SEC     60
+#define DEFAULT_DRY_RUN_MIN_RISE_PCT    2
+#define DEFAULT_DRY_RUN_COOLDOWN_SEC    300
+
+#define DEFAULT_HARDWARE_REVISION       "REV-B"
+
+#endif

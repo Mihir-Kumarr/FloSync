@@ -1,3 +1,34 @@
 <resources>
     <string name="app_name">FloSync</string>
+    <string name="app_version_label">FloSync v1.0.0</string>
+    <string name="drawer_brand_tagline">Smart Water Control</string>
+    <string name="drawer_section_monitor">Monitor</string>
+    <string name="drawer_section_hardware">Hardware &amp; Access</string>
+    <string name="drawer_appearance_title">Appearance</string>
+    <string name="cd_open_navigation_drawer">Open navigation drawer</string>
+    <string name="cd_toggle_password_visibility">Toggle password visibility</string>
+
+    <!-- Dashboard -->
+    <string name="dashboard_water_level">Water Level</string>
+    <string name="dashboard_sonar_offline">Sonar Offline</string>
+    <string name="dashboard_pumping_active">PUMPING</string>
+    <string name="dashboard_pump_control">Pump Control</string>
+    <string name="dashboard_start_pump">Start Pump</string>
+    <string name="dashboard_stop_pump">Stop Pump</string>
+    <string name="dashboard_hub_offline_toast">Hub is offline. Cannot toggle pump.</string>
+    <string name="dashboard_auto_mode_title">Auto-Mode</string>
+    <string name="dashboard_auto_mode_on_desc">Pump fills &amp; stops automatically at your calibrated thresholds</string>
+    <string name="dashboard_auto_mode_off_desc">Manual pump control enabled</string>
+    <string name="dashboard_last_run">Last Run</string>
+    <string name="dashboard_hub_wifi">Hub Wi-Fi</string>
+    <string name="dashboard_tap_to_configure">Tap to configure</string>
+    <string name="dashboard_system_health">System</string>
+    <string name="dashboard_reset_hub">Reset Hub</string>
+    <string name="dashboard_reset_dialog_title">Reset FloSync Hub?</string>
+    <string name="dashboard_reset_dialog_body">This sends a remote reboot command to your hub controller. Active monitoring may pause briefly while it reconnects.</string>
+    <string name="dashboard_reset_confirm">Reset</string>
+    <string name="dashboard_cancel">Cancel</string>
+    <string name="dashboard_pair_title">Sonar Not Connected</string>
+    <string name="dashboard_pair_body">Pair your tank sonar sensor to unlock live water level monitoring, liter readouts, and smart pump automation.</string>
+    <string name="dashboard_pair_cta">Pair Sonar Device</string>
 </resources>

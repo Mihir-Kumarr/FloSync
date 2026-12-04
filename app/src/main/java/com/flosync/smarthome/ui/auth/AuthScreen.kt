@@ -1,31 +1,37 @@
 package com.flosync.smarthome.ui.auth
 
-import android.graphics.BlurMaskFilter
 import android.widget.Toast
-import androidx.compose.animation.*
-import androidx.compose.animation.core.*
-import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Email
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Person
+import androidx.compose.material.icons.filled.Phone
+import androidx.compose.material.icons.filled.Router
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.*
-import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
-import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.SpanStyle
-import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -37,177 +43,175 @@ import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
-import com.flosync.smarthome.ui.theme.*
-import kotlin.math.min
-
-// Data class is unchanged
-data class Blob(
-    val color: Color,
-    val initialX: Float,
-    val initialY: Float,
-    val xAmplitude: Float,
-    val yAmplitude: Float,
-    val delay: Int
-)
+import com.flosync.smarthome.R
+import com.flosync.smarthome.ui.common.AppBackground
+import com.flosync.smarthome.ui.common.FloSyncLogoMark
+import com.flosync.smarthome.ui.common.FloSyncWordmark
+import com.flosync.smarthome.ui.theme.FloSyncTheme
 
 @Composable
 fun AuthScreen(
-    // NEW: Parameters to handle successful authentication
     onAuthSuccess: () -> Unit,
-    // NEW: Get an instance of our ViewModel
     authViewModel: AuthViewModel = viewModel()
 ) {
-    // NEW: Collect the UI state from the ViewModel
     val uiState by authViewModel.uiState.collectAsState()
     val context = LocalContext.current
 
-    // NEW: Effect to handle navigation on success
     LaunchedEffect(uiState.isAuthenticated) {
         if (uiState.isAuthenticated) {
             onAuthSuccess()
         }
     }
 
-    // NEW: Effect to show error messages as Toasts
     LaunchedEffect(uiState.error) {
         uiState.error?.let {
             Toast.makeText(context, it, Toast.LENGTH_LONG).show()
         }
     }
 
-    val configuration = LocalConfiguration.current
-    val screenWidth = configuration.screenWidthDp
-    val screenHeight = configuration.screenHeightDp
-
-    val blobs = listOf(
-        Blob(CyanGlow, 0.1f, 0.1f, 0.3f, 0.2f, 0),
-        Blob(BlueGlow, 0.9f, 0.2f, 0.2f, 0.4f, 2000),
-        Blob(IndigoGlow, 0.3f, 0.8f, 0.3f, 0.3f, 4000)
-    )
-
-    val backgroundColor = if (isSystemInDarkTheme()) AppBackgroundDark else AppBackgroundLight
-
-    Surface(
-        modifier = Modifier.fillMaxSize(),
-        color = backgroundColor
-    ) {
-        Box(modifier = Modifier
-            .fillMaxSize()
-            .statusBarsPadding()
+    AppBackground {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .safeDrawingPadding()
+                .imePadding(),
+            contentAlignment = Alignment.Center
         ) {
-            AnimatedBlobBackground(blobs = blobs, screenWidth = screenWidth, screenHeight = screenHeight)
-
             Column(
                 modifier = Modifier
-                    .fillMaxSize()
-                    .padding(horizontal = 32.dp)
-                    .verticalScroll(rememberScrollState()),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.Center
+                    .fillMaxWidth()
+                    .widthIn(max = 460.dp)
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 24.dp, vertical = 24.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
             ) {
-                GradientText()
-                Spacer(modifier = Modifier.height(8.dp))
+                FloSyncLogoMark(size = 72.dp)
+
+                Spacer(modifier = Modifier.height(14.dp))
+
+                FloSyncWordmark(fontSize = 40.sp)
+
+                Spacer(modifier = Modifier.height(4.dp))
 
                 AnimatedContent(
-                    targetState = uiState.isLoginScreen, // Use state from ViewModel
+                    targetState = uiState.isLoginScreen,
                     transitionSpec = {
-                        fadeIn(animationSpec = tween(300, 150)) togetherWith
-                                fadeOut(animationSpec = tween(150))
-                    }, label = "title_text_animation"
+                        fadeIn(tween(220, 80)) togetherWith fadeOut(tween(140))
+                    },
+                    label = "auth_subtitle_animation"
                 ) { isLogin ->
                     Text(
-                        text = if (isLogin) "Welcome Back" else "Create Account",
-                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f),
-                        fontSize = 18.sp
+                        text = if (isLogin) "Welcome back to your smart water hub" else "Register your FloSync Hub",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center
                     )
                 }
 
-                Spacer(modifier = Modifier.height(48.dp))
+                Spacer(modifier = Modifier.height(28.dp))
 
-                AnimatedVisibility(
-                    visible = !uiState.isLoginScreen, // Use state from ViewModel
-                    enter = fadeIn() + expandVertically(),
-                    exit = fadeOut() + shrinkVertically()
-                ) {
-                    Column {
-                        FrostedGlassTextField(
-                            value = uiState.fullName, // Use state from ViewModel
-                            onValueChange = { authViewModel.onEvent(AuthEvent.FullNameChanged(it)) }, // Send event
-                            label = "Full Name"
-                        )
-                        Spacer(modifier = Modifier.height(16.dp))
-                        FrostedGlassTextField(
-                            value = uiState.phoneNumber, // Use state from ViewModel
-                            onValueChange = { authViewModel.onEvent(AuthEvent.PhoneNumberChanged(it)) }, // Send event
-                            label = "Phone Number",
-                            keyboardType = KeyboardType.Phone
-                        )
-                        Spacer(modifier = Modifier.height(16.dp))
-                        FrostedGlassTextField(
-                            value = uiState.deviceSerialNumber, // Use state from ViewModel
-                            onValueChange = { authViewModel.onEvent(AuthEvent.DeviceSerialChanged(it)) }, // Send event
-                            label = "Device Serial Number"
-                        )
-                        Spacer(modifier = Modifier.height(16.dp))
-                        FrostedGlassTextField(
-                            value = uiState.sonarSerialNumber, // Use state from ViewModel
-                            onValueChange = { authViewModel.onEvent(AuthEvent.SonarSerialChanged(it)) }, // Send event
-                            label = "Sonar Serial Number (Optional)"
-                        )
-                        Spacer(modifier = Modifier.height(16.dp))
-                    }
-                }
-
-                FrostedGlassTextField(
-                    value = uiState.emailOrPhone, // Use state from ViewModel
-                    onValueChange = { authViewModel.onEvent(AuthEvent.EmailOrPhoneChanged(it)) }, // Send event
-                    label = "Email Address" // Firebase phone auth is complex, so we'll stick to email for now
-                )
-                Spacer(modifier = Modifier.height(16.dp))
-                FrostedGlassTextField(
-                    value = uiState.password, // Use state from ViewModel
-                    onValueChange = { authViewModel.onEvent(AuthEvent.PasswordChanged(it)) }, // Send event
-                    label = "Password",
-                    isPassword = true
-                )
-                Spacer(modifier = Modifier.height(32.dp))
-
-                Button(
-                    onClick = { authViewModel.onEvent(AuthEvent.Submit) }, // Send event
+                Surface(
                     modifier = Modifier.fillMaxWidth(),
-                    enabled = !uiState.isLoading, // Disable button when loading
-                    shape = RoundedCornerShape(12.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = CyanGlow.copy(alpha = 0.8f)
-                    )
+                    shape = RoundedCornerShape(28.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f)),
+                    tonalElevation = 1.dp
                 ) {
-                    if (uiState.isLoading) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(24.dp),
-                            color = MaterialTheme.colorScheme.onPrimary,
-                            strokeWidth = 2.dp
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(20.dp),
+                        verticalArrangement = Arrangement.spacedBy(14.dp)
+                    ) {
+                        AnimatedVisibility(
+                            visible = !uiState.isLoginScreen,
+                            enter = fadeIn() + expandVertically(),
+                            exit = fadeOut() + shrinkVertically()
+                        ) {
+                            Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                                AuthTextField(
+                                    value = uiState.fullName,
+                                    onValueChange = { authViewModel.onEvent(AuthEvent.FullNameChanged(it)) },
+                                    label = "Full Name",
+                                    leadingIcon = Icons.Filled.Person,
+                                    testTag = "auth_fullname_input"
+                                )
+                                AuthTextField(
+                                    value = uiState.phoneNumber,
+                                    onValueChange = { authViewModel.onEvent(AuthEvent.PhoneNumberChanged(it)) },
+                                    label = "Phone Number",
+                                    leadingIcon = Icons.Filled.Phone,
+                                    keyboardType = KeyboardType.Phone,
+                                    testTag = "auth_phone_input"
+                                )
+                                AuthTextField(
+                                    value = uiState.deviceSerialNumber,
+                                    onValueChange = { authViewModel.onEvent(AuthEvent.DeviceSerialChanged(it)) },
+                                    label = "Hub Serial Number",
+                                    leadingIcon = Icons.Filled.Router,
+                                    supportingText = "Power on your Hub and connect it to Wi-Fi first so it registers as ready to claim.",
+                                    testTag = "auth_hub_serial_input"
+                                )
+                            }
+                        }
+
+                        AuthTextField(
+                            value = uiState.emailOrPhone,
+                            onValueChange = { authViewModel.onEvent(AuthEvent.EmailOrPhoneChanged(it)) },
+                            label = "Email Address",
+                            leadingIcon = Icons.Filled.Email,
+                            keyboardType = KeyboardType.Email,
+                            testTag = "auth_email_input"
                         )
-                    } else {
-                        AnimatedContent(
-                            targetState = uiState.isLoginScreen,
-                            transitionSpec = {
-                                fadeIn(animationSpec = tween(300, 150)) togetherWith
-                                        fadeOut(animationSpec = tween(150))
-                            }, label = "button_text_animation"
-                        ) { isLogin ->
-                            Text(
-                                text = if (isLogin) "Login" else "Sign Up",
-                                modifier = Modifier.padding(vertical = 8.dp),
-                                fontSize = 16.sp,
-                                fontWeight = FontWeight.Bold
-                            )
+
+                        AuthTextField(
+                            value = uiState.password,
+                            onValueChange = { authViewModel.onEvent(AuthEvent.PasswordChanged(it)) },
+                            label = "Password",
+                            leadingIcon = Icons.Filled.Lock,
+                            isPassword = true,
+                            testTag = "auth_password_input"
+                        )
+
+                        Spacer(modifier = Modifier.height(6.dp))
+
+                        Button(
+                            onClick = { authViewModel.onEvent(AuthEvent.Submit) },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(52.dp)
+                                .testTag("auth_submit_button"),
+                            enabled = !uiState.isLoading,
+                            shape = RoundedCornerShape(16.dp)
+                        ) {
+                            if (uiState.isLoading) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(22.dp),
+                                    color = MaterialTheme.colorScheme.onPrimary,
+                                    strokeWidth = 2.5.dp
+                                )
+                            } else {
+                                AnimatedContent(
+                                    targetState = uiState.isLoginScreen,
+                                    transitionSpec = {
+                                        fadeIn(tween(220, 80)) togetherWith fadeOut(tween(140))
+                                    },
+                                    label = "auth_button_text"
+                                ) { isLogin ->
+                                    Text(
+                                        text = if (isLogin) "Sign In" else "Create Account",
+                                        style = MaterialTheme.typography.labelLarge
+                                    )
+                                }
+                            }
                         }
                     }
                 }
-                Spacer(modifier = Modifier.height(24.dp))
+
+                Spacer(modifier = Modifier.height(16.dp))
 
                 AuthScreenToggler(isLoginScreen = uiState.isLoginScreen) {
-                    authViewModel.onEvent(AuthEvent.ToggleScreen) // Send event
+                    authViewModel.onEvent(AuthEvent.ToggleScreen)
                 }
             }
         }
@@ -216,132 +220,94 @@ fun AuthScreen(
 
 @Composable
 fun AuthScreenToggler(isLoginScreen: Boolean, onClick: () -> Unit) {
+    val primaryColor = MaterialTheme.colorScheme.primary
     val text = if (isLoginScreen) {
         buildAnnotatedString {
             append("Don't have an account? ")
-            withStyle(style = SpanStyle(color = CyanGlow, fontWeight = FontWeight.Bold)) {
+            withStyle(style = SpanStyle(color = primaryColor, fontWeight = FontWeight.Bold)) {
                 append("Sign Up")
             }
         }
     } else {
         buildAnnotatedString {
             append("Already have an account? ")
-            withStyle(style = SpanStyle(color = CyanGlow, fontWeight = FontWeight.Bold)) {
-                append("Login")
+            withStyle(style = SpanStyle(color = primaryColor, fontWeight = FontWeight.Bold)) {
+                append("Sign In")
             }
         }
     }
 
-    Text(
-        text = text,
-        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f),
-        textAlign = TextAlign.Center,
-        modifier = Modifier.clickable(onClick = onClick)
-    )
-}
-
-
-@Composable
-fun GradientText() {
-    val gradientColors = listOf(CyanGlow, BlueGlow)
-    Text(
-        text = "FloSync",
-        style = TextStyle(
-            brush = Brush.linearGradient(colors = gradientColors),
-            fontSize = 60.sp,
-            fontWeight = FontWeight.Bold,
+    TextButton(
+        onClick = onClick,
+        modifier = Modifier.testTag("auth_mode_toggle_button")
+    ) {
+        Text(
+            text = text,
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
             textAlign = TextAlign.Center
         )
-    )
+    }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun FrostedGlassTextField(
+private fun AuthTextField(
     value: String,
     onValueChange: (String) -> Unit,
     label: String,
+    leadingIcon: ImageVector,
     isPassword: Boolean = false,
-    keyboardType: KeyboardType = KeyboardType.Text
+    keyboardType: KeyboardType = KeyboardType.Text,
+    supportingText: String? = null,
+    testTag: String
 ) {
-    val textFieldColors = if (isSystemInDarkTheme()) {
-        Color.White.copy(alpha = 0.1f) to Color.White.copy(alpha = 0.7f)
-    } else {
-        Color.Black.copy(alpha = 0.1f) to Color.Black.copy(alpha = 0.5f)
-    }
+    var passwordVisible by remember { mutableStateOf(false) }
 
-    TextField(
+    OutlinedTextField(
         value = value,
         onValueChange = onValueChange,
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(12.dp))
-            .background(textFieldColors.first),
+            .testTag(testTag),
         label = { Text(label) },
-        shape = RoundedCornerShape(12.dp),
-        colors = TextFieldDefaults.colors(
-            focusedContainerColor = Color.Transparent,
-            unfocusedContainerColor = Color.Transparent,
-            disabledContainerColor = Color.Transparent,
-            focusedIndicatorColor = Color.Transparent,
-            unfocusedIndicatorColor = Color.Transparent,
-            cursorColor = CyanGlow,
-            focusedLabelColor = CyanGlow,
-            unfocusedLabelColor = textFieldColors.second
-        ),
-        singleLine = true,
-        visualTransformation = if (isPassword) PasswordVisualTransformation() else VisualTransformation.None,
-        keyboardOptions = KeyboardOptions(keyboardType = keyboardType)
-    )
-}
-
-
-@Composable
-fun AnimatedBlobBackground(blobs: List<Blob>, screenWidth: Int, screenHeight: Int) {
-    val infiniteTransition = rememberInfiniteTransition(label = "blob_transition")
-    val progress by infiniteTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 8000, easing = LinearEasing),
-            repeatMode = RepeatMode.Reverse
-        ), label = "blob_progress"
-    )
-
-    val density = LocalDensity.current
-    val blurRadius = with(density) { 200f }
-    val blobAlpha = if (isSystemInDarkTheme()) 0.5f else 0.8f
-
-    Canvas(modifier = Modifier.fillMaxSize()) {
-        val paint = Paint().asFrameworkPaint().apply {
-            isAntiAlias = true
-            maskFilter = BlurMaskFilter(blurRadius, BlurMaskFilter.Blur.NORMAL)
-        }
-
-        blobs.forEach { blob ->
-            val x = blob.initialX * screenWidth + (kotlin.math.sin(progress * 2 * Math.PI + blob.delay) * blob.xAmplitude * screenWidth)
-            val y = blob.initialY * screenHeight + (kotlin.math.cos(progress * 2 * Math.PI + blob.delay) * blob.yAmplitude * screenHeight)
-            val radius = min(screenWidth, screenHeight) * 0.4f
-
-            drawIntoCanvas { canvas ->
-                paint.color = blob.color.copy(alpha = blobAlpha).toArgb()
-                canvas.nativeCanvas.drawCircle(
-                    x.toFloat(),
-                    y.toFloat(),
-                    radius,
-                    paint
-                )
+        supportingText = supportingText?.let { text ->
+            { Text(text = text, style = MaterialTheme.typography.bodySmall) }
+        },
+        leadingIcon = {
+            Icon(
+                imageVector = leadingIcon,
+                contentDescription = null
+            )
+        },
+        trailingIcon = if (isPassword) {
+            {
+                IconButton(onClick = { passwordVisible = !passwordVisible }) {
+                    Icon(
+                        imageVector = if (passwordVisible) Icons.Filled.VisibilityOff else Icons.Filled.Visibility,
+                        contentDescription = stringResource(R.string.cd_toggle_password_visibility)
+                    )
+                }
             }
-        }
-    }
+        } else {
+            null
+        },
+        shape = RoundedCornerShape(16.dp),
+        singleLine = true,
+        visualTransformation = if (isPassword && !passwordVisible) {
+            PasswordVisualTransformation()
+        } else {
+            VisualTransformation.None
+        },
+        keyboardOptions = KeyboardOptions(
+            keyboardType = if (isPassword) KeyboardType.Password else keyboardType
+        )
+    )
 }
-
 
 @Preview(showBackground = true, showSystemUi = true)
 @Composable
 fun AuthScreenPreview() {
-    // We pass a dummy function for the preview
-    FloSyncTheme {
+    FloSyncTheme(darkTheme = false, dynamicColor = false) {
         AuthScreen(onAuthSuccess = {})
     }
 }

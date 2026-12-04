@@ -1,7 +1,6 @@
 package com.flosync.smarthome.ui.common
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.MaterialTheme
@@ -11,42 +10,46 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import com.flosync.smarthome.ui.theme.BlueGlow
-import com.flosync.smarthome.ui.theme.CyanGlow
+import com.flosync.smarthome.ui.theme.LocalIsDarkTheme
 
 @Composable
-fun AppBackground(content: @Composable () -> Unit) {
+fun AppBackground(
+    modifier: Modifier = Modifier,
+    content: @Composable () -> Unit
+) {
+    val isDark = LocalIsDarkTheme.current
     val backgroundColor = MaterialTheme.colorScheme.background
-    val gradientColor = if (isSystemInDarkTheme()) CyanGlow else BlueGlow
-
-    val gradientBrush = Brush.radialGradient(
-        colors = listOf(gradientColor.copy(alpha = 0.1f), Color.Transparent),
-        center = Offset(0f, 0f),
-        radius = 800f
-    )
+    val primaryAccent = MaterialTheme.colorScheme.primary
+    val tertiaryAccent = MaterialTheme.colorScheme.tertiary
 
     Box(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxSize()
             .background(backgroundColor)
             .drawBehind {
-                // Draw a subtle geometric pattern
-                for (i in 0..size.width.toInt() step 100) {
-                    drawLine(
-                        color = Color.Gray.copy(alpha = 0.05f),
-                        start = Offset(i.toFloat(), 0f),
-                        end = Offset(i.toFloat(), size.height)
-                    )
-                }
-                for (i in 0..size.height.toInt() step 100) {
-                    drawLine(
-                        color = Color.Gray.copy(alpha = 0.05f),
-                        start = Offset(0f, i.toFloat()),
-                        end = Offset(size.width, i.toFloat())
-                    )
-                }
+                val primaryAlpha = if (isDark) 0.10f else 0.08f
+                val secondaryAlpha = if (isDark) 0.07f else 0.05f
+
+                drawCircle(
+                    brush = Brush.radialGradient(
+                        colors = listOf(primaryAccent.copy(alpha = primaryAlpha), Color.Transparent),
+                        center = Offset(size.width * 0.15f, size.height * 0.08f),
+                        radius = size.maxDimension * 0.55f
+                    ),
+                    radius = size.maxDimension * 0.55f,
+                    center = Offset(size.width * 0.15f, size.height * 0.08f)
+                )
+
+                drawCircle(
+                    brush = Brush.radialGradient(
+                        colors = listOf(tertiaryAccent.copy(alpha = secondaryAlpha), Color.Transparent),
+                        center = Offset(size.width * 0.90f, size.height * 0.88f),
+                        radius = size.maxDimension * 0.45f
+                    ),
+                    radius = size.maxDimension * 0.45f,
+                    center = Offset(size.width * 0.90f, size.height * 0.88f)
+                )
             }
-            .background(brush = gradientBrush)
     ) {
         content()
     }
