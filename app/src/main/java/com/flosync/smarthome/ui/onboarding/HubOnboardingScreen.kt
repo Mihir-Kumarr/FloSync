@@ -1,8 +1,12 @@
 package com.flosync.smarthome.ui.onboarding
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.provider.Settings
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
@@ -48,12 +52,10 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.flosync.smarthome.ui.common.AppBackground
-import com.google.mlkit.vision.barcode.common.Barcode
-import com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions
-import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -64,6 +66,7 @@ fun HubOnboardingScreen(
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val context = LocalContext.current
+    var showQrScanner by remember { mutableStateOf(false) }
 
     LaunchedEffect(uiState.isOnboardingComplete) {
         if (uiState.isOnboardingComplete) {
@@ -72,7 +75,9 @@ fun HubOnboardingScreen(
     }
 
     val handleBack: () -> Unit = {
-        if (uiState.currentStep == OnboardingStep.SCAN_QR) {
+        if (showQrScanner) {
+            showQrScanner = false
+        } else if (uiState.currentStep == OnboardingStep.SCAN_QR) {
             onNavigateBackToSignIn()
         } else {
             viewModel.onEvent(HubOnboardingEvent.GoBackStep)
@@ -81,31 +86,35 @@ fun HubOnboardingScreen(
 
     BackHandler(onBack = handleBack)
 
-    val launchQrScanner: () -> Unit = {
-        val options = GmsBarcodeScannerOptions.Builder()
-            .setBarcodeFormats(Barcode.FORMAT_QR_CODE)
-            .enableAutoZoom()
-            .build()
-        val scanner = GmsBarcodeScanning.getClient(context, options)
-        scanner.startScan()
-            .addOnSuccessListener { barcode ->
-                val raw = barcode.rawValue.orEmpty()
-                if (raw.isNotBlank()) {
-                    viewModel.onEvent(HubOnboardingEvent.QrScanned(raw))
-                } else {
-                    viewModel.onEvent(HubOnboardingEvent.QrScanFailed("QR code was empty. Try scanning again."))
-                }
-            }
-            .addOnFailureListener { err ->
-                viewModel.onEvent(
-                    HubOnboardingEvent.QrScanFailed(
-                        err.localizedMessage ?: "QR scanner unavailable on this device. You can enter the Hub Wi-Fi details manually below."
-                    )
+    val cameraPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            showQrScanner = true
+        } else {
+            viewModel.onEvent(
+                HubOnboardingEvent.QrScanFailed(
+                    "Camera permission is required to scan the Hub QR code. Allow Camera access or enter Hub Wi-Fi details manually below."
                 )
-            }
+            )
+        }
     }
 
-    AppBackground {
+    val launchQrScanner: () -> Unit = {
+        viewModel.onEvent(HubOnboardingEvent.ClearError)
+        val hasCameraPermission = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.CAMERA
+        ) == PackageManager.PERMISSION_GRANTED
+        if (hasCameraPermission) {
+            showQrScanner = true
+        } else {
+            cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+        }
+    }
+
+    Box(modifier = Modifier.fillMaxSize()) {
+        AppBackground {
         Scaffold(
             containerColor = androidx.compose.ui.graphics.Color.Transparent,
             topBar = {
@@ -222,6 +231,23 @@ fun HubOnboardingScreen(
                     Spacer(modifier = Modifier.height(24.dp))
                 }
             }
+        }
+        }
+
+        if (showQrScanner) {
+            QrScannerOverlay(
+                onQrCodeScanned = { raw ->
+                    showQrScanner = false
+                    viewModel.onEvent(HubOnboardingEvent.QrScanned(raw))
+                },
+                onCameraError = { errMsg ->
+                    showQrScanner = false
+                    viewModel.onEvent(HubOnboardingEvent.QrScanFailed(errMsg))
+                },
+                onDismiss = {
+                    showQrScanner = false
+                }
+            )
         }
     }
 }
