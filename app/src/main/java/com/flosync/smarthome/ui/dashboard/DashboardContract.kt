@@ -3,6 +3,7 @@ package com.flosync.smarthome.ui.dashboard
 sealed interface DashboardEvent {
     object ToggleMotorState : DashboardEvent
     data class SetAutoMode(val isEnabled: Boolean) : DashboardEvent
+    object CancelTimer : DashboardEvent
     object ClearFault : DashboardEvent
     object ResetDevice : DashboardEvent
     object ToggleWifiSheet : DashboardEvent
@@ -28,5 +29,12 @@ data class DashboardUiState(
     val faultReason: String = "NONE",
     val dryRunEnabled: Boolean = true,
     val dryRunState: String = "IDLE",
-    val dryRunCooldownRemaining: Int = 0
+    val dryRunCooldownRemaining: Int = 0,
+    val autoResumeMinutes: Int = 120,
+    val autoResumeRemainingMin: Int = 0,
+    val timerActive: Boolean = false,
+    val timerRemainingSec: Int = 0,
+    val installedFirmwareVersion: String = "",
+    val latestFirmwareVersion: String = "",
+    val isFirmwareUpdateAvailable: Boolean = false
 )

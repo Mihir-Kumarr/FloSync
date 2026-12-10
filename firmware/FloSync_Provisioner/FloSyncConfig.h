@@ -66,8 +66,12 @@ struct UserConfig
   uint8_t dryRunMinRisePct;
   uint16_t dryRunRetryCooldownSec;
 
-  // Reserved
-  uint8_t reserved[16];
+  // Auto-Mode Fail-Safe: auto re-enable AUTO mode after N minutes in MANUAL (0 = disabled)
+  uint16_t autoResumeMinutes;
+  uint8_t autoResumeConfigured;
+
+  // Reserved (exact same struct size as v2)
+  uint8_t reserved[13];
 };
 
 // ==========================================================
@@ -131,7 +135,41 @@ struct FloSyncEEPROM
 #define DEFAULT_DRY_RUN_TIMEOUT_SEC     60
 #define DEFAULT_DRY_RUN_MIN_RISE_PCT    2
 #define DEFAULT_DRY_RUN_COOLDOWN_SEC    300
+#define DEFAULT_AUTO_RESUME_MINUTES     120  // Auto re-enable Auto Mode after 2 hours
 
 #define DEFAULT_HARDWARE_REVISION       "REV-B"
+
+// ==========================================================
+// WEEKLY SCHEDULER EEPROM STORAGE (Offset 600 — Non-Breaking)
+// ==========================================================
+#define FLOSYNC_SCHEDULE_EEPROM_OFFSET  600
+#define FLOSYNC_SCHEDULE_MAGIC          0x46535331UL
+#define FLOSYNC_MAX_SCHEDULES           6
+
+enum ScheduleStopMode : uint8_t
+{
+  SCHED_STOP_SENSOR = 0, // Stop automatically via ultrasonic tank-full autocut
+  SCHED_STOP_TIME   = 1  // Stop at endHour:endMin
+};
+
+struct ScheduleSlot
+{
+  uint8_t enabled;     // 0 = off, 1 = on
+  uint8_t daysMask;    // Bit 0=Sun, 1=Mon, 2=Tue, 3=Wed, 4=Thu, 5=Fri, 6=Sat
+  uint8_t startHour;   // 0..23
+  uint8_t startMin;    // 0..59
+  uint8_t stopMode;    // 0 = SENSOR, 1 = TIME
+  uint8_t endHour;     // 0..23
+  uint8_t endMin;      // 0..59
+  uint8_t reserved;
+};
+
+struct ScheduleTable
+{
+  uint32_t magic;
+  uint16_t version;
+  uint16_t reserved;
+  ScheduleSlot slots[FLOSYNC_MAX_SCHEDULES];
+};
 
 #endif

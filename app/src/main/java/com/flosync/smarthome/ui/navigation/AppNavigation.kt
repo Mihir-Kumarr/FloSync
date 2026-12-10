@@ -11,12 +11,14 @@ import com.flosync.smarthome.ui.MainScreen
 import com.flosync.smarthome.ui.MainViewModel
 import com.flosync.smarthome.ui.SplashScreen
 import com.flosync.smarthome.ui.auth.AuthScreen
+import com.flosync.smarthome.ui.onboarding.HubOnboardingScreen
 import com.flosync.smarthome.ui.theme.ThemeMode
 import com.google.firebase.auth.FirebaseAuth
 
 object Routes {
     const val SPLASH_SCREEN = "splash_screen"
     const val AUTH_SCREEN = "auth_screen"
+    const val HUB_ONBOARDING = "hub_onboarding"
     const val MAIN_SCREEN = "main_screen"
 }
 
@@ -51,6 +53,21 @@ fun AppNavigation(
                     navController.navigate(Routes.MAIN_SCREEN) {
                         popUpTo(Routes.AUTH_SCREEN) { inclusive = true }
                     }
+                },
+                onStartHubOnboarding = {
+                    navController.navigate(Routes.HUB_ONBOARDING)
+                }
+            )
+        }
+        composable(Routes.HUB_ONBOARDING) {
+            HubOnboardingScreen(
+                onOnboardingComplete = {
+                    navController.navigate(Routes.MAIN_SCREEN) {
+                        popUpTo(Routes.AUTH_SCREEN) { inclusive = true }
+                    }
+                },
+                onNavigateBackToSignIn = {
+                    navController.popBackStack()
                 }
             )
         }

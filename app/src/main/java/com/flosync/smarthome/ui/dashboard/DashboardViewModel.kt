@@ -30,6 +30,9 @@ class DashboardViewModel : ViewModel() {
     private var devicePath: String? = null
     private var deviceListener: ValueEventListener? = null
     private var networkListener: ValueEventListener? = null
+    private var releaseListener: ValueEventListener? = null
+    private var latestReleaseVersion: String = ""
+    private var latestReleaseUrl: String = ""
 
     private var isWaitingForHubPong = false
     private val pingIntervalMs = 30_000L
@@ -37,6 +40,44 @@ class DashboardViewModel : ViewModel() {
 
     init {
         fetchUserAndSetupListener()
+        attachFirmwareReleaseListener()
+        startLocalTimerTick()
+    }
+
+    private fun startLocalTimerTick() {
+        viewModelScope.launch {
+            while (isActive) {
+                delay(1000L)
+                _uiState.update { s ->
+                    if (s.timerActive && s.timerRemainingSec > 0) {
+                        s.copy(timerRemainingSec = s.timerRemainingSec - 1)
+                    } else s
+                }
+            }
+        }
+    }
+
+    private fun attachFirmwareReleaseListener() {
+        val ref = database.getReference("firmware_releases/latest")
+        releaseListener = object : ValueEventListener {
+            override fun onDataChange(snapshot: DataSnapshot) {
+                latestReleaseVersion = snapshot.child("version").getValue<String>().orEmpty().trim()
+                latestReleaseUrl = snapshot.child("url").getValue<String>().orEmpty().trim()
+                _uiState.update { current ->
+                    val available = latestReleaseVersion.isNotBlank() &&
+                        latestReleaseUrl.isNotBlank() &&
+                        current.installedFirmwareVersion.isNotBlank() &&
+                        !current.installedFirmwareVersion.equals("Pending sync", ignoreCase = true) &&
+                        !current.installedFirmwareVersion.equals(latestReleaseVersion, ignoreCase = true)
+                    current.copy(
+                        latestFirmwareVersion = latestReleaseVersion,
+                        isFirmwareUpdateAvailable = available
+                    )
+                }
+            }
+            override fun onCancelled(error: DatabaseError) {}
+        }
+        ref.addValueEventListener(releaseListener!!)
     }
 
     private fun fetchUserAndSetupListener() {
@@ -81,6 +122,11 @@ class DashboardViewModel : ViewModel() {
                 val faultReason = snapshot.child("faultReason").getValue<String>() ?: "NONE"
                 val dryRunState = snapshot.child("dryRunState").getValue<String>() ?: "IDLE"
                 val dryRunCooldownRemaining = snapshot.child("dryRunCooldownRemaining").getValue<Int>() ?: 0
+                val autoResumeMinutes = snapshot.child("config/autoResumeMinutes").getValue<Int>() ?: 120
+                val autoResumeRemainingMin = snapshot.child("autoResumeRemainingMin").getValue<Int>() ?: 0
+                val timerActive = snapshot.child("timer/active").getValue<Boolean>() ?: false
+                val timerRemainingSec = snapshot.child("timer/remainingSec").getValue<Int>() ?: 0
+                val installedFw = snapshot.child("firmwareVersion").getValue<String>().orEmpty().trim()
 
                 if (hubConnection == "PONG") {
                     isWaitingForHubPong = false
@@ -95,6 +141,12 @@ class DashboardViewModel : ViewModel() {
                     else -> "Offline"
                 }
 
+                val updateAvailable = latestReleaseVersion.isNotBlank() &&
+                    latestReleaseUrl.isNotBlank() &&
+                    installedFw.isNotBlank() &&
+                    !installedFw.equals("Pending sync", ignoreCase = true) &&
+                    !installedFw.equals(latestReleaseVersion, ignoreCase = true)
+
                 _uiState.update {
                     it.copy(
                         isMotorOn = motState,
@@ -108,7 +160,14 @@ class DashboardViewModel : ViewModel() {
                         faultReason = faultReason,
                         dryRunEnabled = dryRunEnabled,
                         dryRunState = dryRunState,
-                        dryRunCooldownRemaining = dryRunCooldownRemaining
+                        dryRunCooldownRemaining = dryRunCooldownRemaining,
+                        autoResumeMinutes = autoResumeMinutes,
+                        autoResumeRemainingMin = autoResumeRemainingMin,
+                        timerActive = timerActive,
+                        timerRemainingSec = timerRemainingSec,
+                        installedFirmwareVersion = installedFw,
+                        latestFirmwareVersion = latestReleaseVersion,
+                        isFirmwareUpdateAvailable = updateAvailable
                     )
                 }
             }
@@ -157,12 +216,22 @@ class DashboardViewModel : ViewModel() {
         when (event) {
             is DashboardEvent.SetAutoMode -> setAutoMode(event.isEnabled)
             DashboardEvent.ToggleMotorState -> toggleMotorState()
+            DashboardEvent.CancelTimer -> cancelTimer()
             DashboardEvent.ClearFault -> clearFault()
             DashboardEvent.ResetDevice -> resetDevice()
             DashboardEvent.ToggleWifiSheet -> _uiState.update { it.copy(isWifiSheetVisible = !it.isWifiSheetVisible) }
             DashboardEvent.ScanForWifiNetworks -> scanForNetworks()
             is DashboardEvent.SubmitWifiCredentials -> submitWifiCredentials(event.ssid, event.pass)
             DashboardEvent.Logout -> auth.signOut()
+        }
+    }
+
+    private fun cancelTimer() {
+        devicePath?.let { path ->
+            viewModelScope.launch {
+                database.getReference(path).child("timer/command").setValue("CANCEL").await()
+                writeLog("Countdown timer cancelled from Dashboard")
+            }
         }
     }
 
@@ -185,12 +254,9 @@ class DashboardViewModel : ViewModel() {
             viewModelScope.launch {
                 val newState = !uiState.value.isMotorOn
                 val action = if (newState) "START" else "STOP"
-                writeLog("Manual command: $action")
-
+                // Never turn off Auto Mode on manual motor toggle — Hub applies a safe temporary override
                 database.getReference(path).child("motState").setValue(newState).await()
-                if (newState) {
-                    database.getReference(path).child("mode").setValue("manual").await()
-                }
+                writeLog("Manual command: $action (Auto mode preserved)")
             }
         }
     }
@@ -267,6 +333,9 @@ class DashboardViewModel : ViewModel() {
             val deviceRef = database.getReference(path)
             deviceListener?.let { deviceRef.removeEventListener(it) }
             networkListener?.let { deviceRef.child("Network").removeEventListener(it) }
+        }
+        releaseListener?.let {
+            database.getReference("firmware_releases/latest").removeEventListener(it)
         }
     }
 }

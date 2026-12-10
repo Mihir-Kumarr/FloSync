@@ -28,9 +28,40 @@ class SettingsViewModel : ViewModel() {
 
     private var devicePath: String? = null
     private var deviceListener: ValueEventListener? = null
+    private var releaseListener: ValueEventListener? = null
 
     init {
         attachHubListener()
+        attachReleaseListener()
+    }
+
+    private fun computeUpdateAvailable(installed: String, latest: String, url: String): Boolean {
+        val cur = installed.trim()
+        val target = latest.trim()
+        if (target.isBlank() || url.isBlank()) return false
+        if (cur.isBlank() || cur.equals("Pending sync", ignoreCase = true)) return false
+        return !cur.equals(target, ignoreCase = true)
+    }
+
+    private fun attachReleaseListener() {
+        val ref = database.getReference("firmware_releases/latest")
+        releaseListener = object : ValueEventListener {
+            override fun onDataChange(snapshot: DataSnapshot) {
+                val version = snapshot.child("version").getValue<String>().orEmpty().trim()
+                val url = snapshot.child("url").getValue<String>().orEmpty().trim()
+                val notes = snapshot.child("notes").getValue<String>().orEmpty().trim()
+                _uiState.update { current ->
+                    current.copy(
+                        latestReleaseVersion = version,
+                        latestReleaseUrl = url,
+                        latestReleaseNotes = notes,
+                        isUpdateAvailable = computeUpdateAvailable(current.firmwareVersion, version, url)
+                    )
+                }
+            }
+            override fun onCancelled(error: DatabaseError) {}
+        }
+        ref.addValueEventListener(releaseListener!!)
     }
 
     private fun attachHubListener() {
@@ -73,10 +104,18 @@ class SettingsViewModel : ViewModel() {
                         val dryRunEnabled = snapshot.child("config/dryRunEnabled").getValue<Boolean>() ?: true
                         val dryRunState = snapshot.child("dryRunState").getValue<String>() ?: "IDLE"
                         val cooldownRem = snapshot.child("dryRunCooldownRemaining").getValue<Int>() ?: 0
+                        val autoResumeMinutes = snapshot.child("config/autoResumeMinutes").getValue<Int>() ?: 120
+                        val autoResumeRemainingMin = snapshot.child("autoResumeRemainingMin").getValue<Int>() ?: 0
                         val otaEnabled = snapshot.child("otaEnabled").getValue<Boolean>() ?: false
+                        val otaStatus = snapshot.child("ota/status").getValue<String>()
+                            ?.ifBlank { "IDLE" } ?: "IDLE"
+                        val otaTrigger = snapshot.child("ota/trigger").getValue<Boolean>() ?: false
+                        val isUpdating = otaTrigger ||
+                            otaStatus.startsWith("DOWNLOADING", ignoreCase = true) ||
+                            otaStatus.startsWith("QUEUED", ignoreCase = true)
 
-                        _uiState.update {
-                            it.copy(
+                        _uiState.update { current ->
+                            current.copy(
                                 isLoading = false,
                                 deviceId = deviceId,
                                 hardwareRevision = hwRev,
@@ -91,7 +130,16 @@ class SettingsViewModel : ViewModel() {
                                 dryRunEnabled = dryRunEnabled,
                                 dryRunState = dryRunState,
                                 dryRunCooldownRemaining = cooldownRem,
-                                otaEnabled = otaEnabled
+                                autoResumeMinutes = autoResumeMinutes,
+                                autoResumeRemainingMin = autoResumeRemainingMin,
+                                otaEnabled = otaEnabled,
+                                isUpdateAvailable = computeUpdateAvailable(
+                                    fwVer,
+                                    current.latestReleaseVersion,
+                                    current.latestReleaseUrl
+                                ),
+                                otaStatus = otaStatus,
+                                isOtaUpdating = isUpdating
                             )
                         }
                     }
@@ -110,9 +158,76 @@ class SettingsViewModel : ViewModel() {
     fun onEvent(event: SettingsEvent) {
         when (event) {
             is SettingsEvent.ToggleOta -> toggleOta(event.enabled)
+            is SettingsEvent.UpdateAutoResumeMinutes -> updateAutoResumeMinutes(event.minutes)
+            SettingsEvent.InstallLatestUpdate -> installLatestUpdate()
             SettingsEvent.ClearFault -> clearFault()
             SettingsEvent.RebootHub -> rebootHub()
             SettingsEvent.ClearMessages -> _uiState.update { it.copy(error = null, successMessage = null) }
+        }
+    }
+
+    private fun updateAutoResumeMinutes(minutes: Int) {
+        val path = devicePath ?: return
+        viewModelScope.launch {
+            try {
+                val updates = mapOf(
+                    "config/autoResumeMinutes" to minutes,
+                    "config/update" to "save"
+                )
+                database.getReference(path).updateChildren(updates).await()
+                val label = if (minutes == 0) "disabled" else if (minutes >= 60) "${minutes / 60}h" else "${minutes}m"
+                writeLog("Auto-mode fail-safe timer set to $label")
+                _uiState.update {
+                    it.copy(
+                        autoResumeMinutes = minutes,
+                        successMessage = if (minutes == 0) {
+                            "Auto-mode auto-resume timer disabled."
+                        } else {
+                            "Auto mode will automatically re-enable after $label in Manual mode."
+                        }
+                    )
+                }
+            } catch (e: Exception) {
+                _uiState.update { it.copy(error = e.message) }
+            }
+        }
+    }
+
+    private fun installLatestUpdate() {
+        val path = devicePath ?: return
+        val state = _uiState.value
+        val url = state.latestReleaseUrl.trim()
+        val targetVer = state.latestReleaseVersion.trim()
+        if (!url.startsWith("http://") && !url.startsWith("https://")) {
+            _uiState.update { it.copy(error = "No valid firmware release URL published on server.") }
+            return
+        }
+        if (url.contains("github.com/") && url.contains("/blob/")) {
+            _uiState.update {
+                it.copy(error = "Published release URL must be a direct .bin link, not a GitHub /blob/ page.")
+            }
+            return
+        }
+
+        viewModelScope.launch {
+            try {
+                val updates = mapOf(
+                    "ota/url" to url,
+                    "ota/status" to "QUEUED ($targetVer)",
+                    "ota/trigger" to true
+                )
+                database.getReference(path).updateChildren(updates).await()
+                writeLog("Firmware update to $targetVer queued")
+                _uiState.update {
+                    it.copy(
+                        isOtaUpdating = true,
+                        otaStatus = "QUEUED ($targetVer)",
+                        successMessage = "Update to $targetVer queued. Keep Hub powered until it restarts."
+                    )
+                }
+            } catch (e: Exception) {
+                _uiState.update { it.copy(error = e.message) }
+            }
         }
     }
 
@@ -190,6 +305,9 @@ class SettingsViewModel : ViewModel() {
         super.onCleared()
         devicePath?.let { path ->
             deviceListener?.let { database.getReference(path).removeEventListener(it) }
+        }
+        releaseListener?.let {
+            database.getReference("firmware_releases/latest").removeEventListener(it)
         }
     }
 }

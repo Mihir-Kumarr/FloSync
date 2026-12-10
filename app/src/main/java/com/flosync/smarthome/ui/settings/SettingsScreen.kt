@@ -9,8 +9,10 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AutoMode
 import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Router
@@ -38,6 +40,7 @@ fun SettingsScreen(
     val uiState by settingsViewModel.uiState.collectAsState()
     val context = LocalContext.current
     var showRebootConfirmDialog by remember { mutableStateOf(false) }
+    var showOtaConfirmDialog by remember { mutableStateOf(false) }
 
     val semanticColors = LocalFloSyncColors.current
     val isSensorOnline = uiState.sensorStatus.equals("online", ignoreCase = true)
@@ -93,6 +96,48 @@ fun SettingsScreen(
             },
             dismissButton = {
                 TextButton(onClick = { showRebootConfirmDialog = false }) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
+
+    if (showOtaConfirmDialog) {
+        AlertDialog(
+            onDismissRequest = { showOtaConfirmDialog = false },
+            icon = {
+                Icon(
+                    imageVector = Icons.Filled.CloudDownload,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary
+                )
+            },
+            title = {
+                Text(
+                    "Install Firmware ${uiState.latestReleaseVersion}?",
+                    style = MaterialTheme.typography.headlineSmall
+                )
+            },
+            text = {
+                Text(
+                    text = "Your Hub will safely stop the pump, free memory, verify the firmware image, and restart automatically. All Wi-Fi, calibration, and schedule settings are preserved. Do not unplug power while updating.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showOtaConfirmDialog = false
+                        settingsViewModel.onEvent(SettingsEvent.InstallLatestUpdate)
+                    },
+                    modifier = Modifier.testTag("confirm_url_ota_button")
+                ) {
+                    Text("Install Update")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showOtaConfirmDialog = false }) {
                     Text("Cancel")
                 }
             }
@@ -330,7 +375,112 @@ fun SettingsScreen(
                 }
             }
 
-            // 4. Maintenance & Remote OTA Card
+            // 4. Auto-Mode Fail-Safe Timer Card
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(24.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(18.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.AutoMode,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                            Text(
+                                text = "Auto-Mode Fail-Safe",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(50),
+                            color = if (uiState.autoResumeMinutes > 0) {
+                                MaterialTheme.colorScheme.primaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.surfaceContainerHighest
+                            }
+                        ) {
+                            val badgeLabel = when {
+                                uiState.autoResumeMinutes == 0 -> "Off"
+                                uiState.autoResumeMinutes >= 60 -> "After ${uiState.autoResumeMinutes / 60}h"
+                                else -> "After ${uiState.autoResumeMinutes}m"
+                            }
+                            Text(
+                                text = badgeLabel,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (uiState.autoResumeMinutes > 0) {
+                                    MaterialTheme.colorScheme.onPrimaryContainer
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
+
+                    Text(
+                        text = "Manual motor toggles never disable Auto Mode. If Auto Mode is switched off manually, the Hub will automatically re-enable it after this timeout.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+
+                    val timerOptions = listOf(
+                        30 to "30m",
+                        60 to "1h",
+                        120 to "2h",
+                        240 to "4h",
+                        480 to "8h",
+                        0 to "Off"
+                    )
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        timerOptions.chunked(3).forEach { rowItems ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                rowItems.forEach { (minutes, label) ->
+                                    FilterChip(
+                                        selected = uiState.autoResumeMinutes == minutes,
+                                        onClick = {
+                                            settingsViewModel.onEvent(
+                                                SettingsEvent.UpdateAutoResumeMinutes(minutes)
+                                            )
+                                        },
+                                        label = {
+                                            Text(
+                                                text = label,
+                                                style = MaterialTheme.typography.labelMedium,
+                                                modifier = Modifier.fillMaxWidth()
+                                            )
+                                        },
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .testTag("auto_resume_chip_$minutes")
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 5. Maintenance & Remote OTA Card
             Surface(
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(24.dp),
@@ -343,11 +493,127 @@ fun SettingsScreen(
                         .padding(18.dp),
                     verticalArrangement = Arrangement.spacedBy(14.dp)
                 ) {
-                    Text(
-                        text = "Maintenance & Updates",
-                        style = MaterialTheme.typography.titleMedium,
-                        color = MaterialTheme.colorScheme.onSurface
-                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Firmware & Maintenance",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        val isOtaError = uiState.otaStatus.startsWith("FAILED", ignoreCase = true)
+                        Surface(
+                            shape = RoundedCornerShape(50),
+                            color = when {
+                                isOtaError -> MaterialTheme.colorScheme.errorContainer
+                                uiState.isOtaUpdating -> MaterialTheme.colorScheme.tertiaryContainer
+                                uiState.isUpdateAvailable -> MaterialTheme.colorScheme.primaryContainer
+                                else -> semanticColors.onlineContainer
+                            }
+                        ) {
+                            Text(
+                                text = when {
+                                    uiState.isOtaUpdating -> "Updating..."
+                                    isOtaError -> "Last OTA Failed"
+                                    uiState.isUpdateAvailable -> "Update Available"
+                                    else -> "Up to Date"
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = when {
+                                    isOtaError -> MaterialTheme.colorScheme.onErrorContainer
+                                    uiState.isOtaUpdating -> MaterialTheme.colorScheme.onTertiaryContainer
+                                    uiState.isUpdateAvailable -> MaterialTheme.colorScheme.onPrimaryContainer
+                                    else -> semanticColors.onOnlineContainer
+                                },
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
+
+                    // Automatic Cloud Firmware Release Check (/firmware_releases/latest)
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            MiniTelemetryPill(
+                                label = "Installed",
+                                value = uiState.firmwareVersion,
+                                modifier = Modifier.weight(1f)
+                            )
+                            MiniTelemetryPill(
+                                label = "Latest Release",
+                                value = uiState.latestReleaseVersion.ifBlank { "Checking..." },
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+
+                        if (uiState.isUpdateAvailable && uiState.latestReleaseNotes.isNotBlank()) {
+                            Surface(
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(14.dp),
+                                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
+                            ) {
+                                Text(
+                                    text = "What's new: ${uiState.latestReleaseNotes}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.padding(12.dp)
+                                )
+                            }
+                        }
+
+                        if (uiState.otaStatus.isNotBlank() && uiState.otaStatus != "IDLE") {
+                            Text(
+                                text = "Hub OTA Status: ${uiState.otaStatus}",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = if (uiState.otaStatus.startsWith("FAILED", ignoreCase = true)) {
+                                    MaterialTheme.colorScheme.error
+                                } else {
+                                    MaterialTheme.colorScheme.primary
+                                }
+                            )
+                        }
+
+                        Button(
+                            onClick = { showOtaConfirmDialog = true },
+                            enabled = !uiState.isOtaUpdating && uiState.isUpdateAvailable,
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                                .testTag("trigger_url_ota_button")
+                        ) {
+                            if (uiState.isOtaUpdating) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(18.dp),
+                                    strokeWidth = 2.dp,
+                                    color = MaterialTheme.colorScheme.onPrimary
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text("Flashing Firmware...", style = MaterialTheme.typography.labelLarge)
+                            } else {
+                                Icon(
+                                    imageVector = if (uiState.isUpdateAvailable) Icons.Filled.CloudDownload else Icons.Filled.CheckCircle,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = if (uiState.isUpdateAvailable) {
+                                        "Install Update (${uiState.latestReleaseVersion})"
+                                    } else {
+                                        "Firmware is Up to Date"
+                                    },
+                                    style = MaterialTheme.typography.labelLarge
+                                )
+                            }
+                        }
+                    }
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
 
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -370,12 +636,12 @@ fun SettingsScreen(
                         }
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "Enable Arduino OTA Mode",
+                                text = "Enable Local Arduino OTA (LAN)",
                                 style = MaterialTheme.typography.titleSmall,
                                 color = MaterialTheme.colorScheme.onSurface
                             )
                             Text(
-                                text = "Allows wireless firmware flashing on your local Wi-Fi",
+                                text = "Allows wireless flashing from Arduino IDE on the same Wi-Fi",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )

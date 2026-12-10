@@ -7,11 +7,13 @@ import androidx.compose.material.icons.automirrored.outlined.ReceiptLong
 import androidx.compose.material.icons.filled.Dashboard
 import androidx.compose.material.icons.filled.Group
 import androidx.compose.material.icons.filled.Router
+import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.WifiTethering
 import androidx.compose.material.icons.outlined.Dashboard
 import androidx.compose.material.icons.outlined.Group
 import androidx.compose.material.icons.outlined.Router
+import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material.icons.outlined.WifiTethering
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -27,6 +29,13 @@ sealed class DrawerNavItem(
         icon = Icons.Filled.Dashboard,
         unselectedIcon = Icons.Outlined.Dashboard,
         title = "Dashboard"
+    )
+
+    object Scheduler : DrawerNavItem(
+        route = "scheduler",
+        icon = Icons.Filled.Schedule,
+        unselectedIcon = Icons.Outlined.Schedule,
+        title = "Timer & Scheduler"
     )
 
     object Logs : DrawerNavItem(

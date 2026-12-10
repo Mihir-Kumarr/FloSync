@@ -41,6 +41,7 @@ import com.flosync.smarthome.ui.common.FloSyncBrandLockup
 import com.flosync.smarthome.ui.dashboard.DashboardScreen
 import com.flosync.smarthome.ui.logs.LogsScreen
 import com.flosync.smarthome.ui.navigation.DrawerNavItem
+import com.flosync.smarthome.ui.schedule.ScheduleScreen
 import com.flosync.smarthome.ui.settings.SettingsScreen
 import com.flosync.smarthome.ui.smartconfig.SmartConfigScreen
 import com.flosync.smarthome.ui.theme.ThemeMode
@@ -66,6 +67,7 @@ fun MainScreen(
 
     val monitorItems = listOf(
         DrawerNavItem.Dashboard,
+        DrawerNavItem.Scheduler,
         DrawerNavItem.Logs
     )
     val hardwareItems = listOf(
@@ -282,6 +284,7 @@ fun MainScreen(
                                 }
                             )
                         }
+                        composable(DrawerNavItem.Scheduler.route) { ScheduleScreen() }
                         composable(DrawerNavItem.Logs.route) { LogsScreen() }
                         composable(DrawerNavItem.Users.route) { UsersScreen() }
                         composable(DrawerNavItem.Settings.route) { SettingsScreen() }

@@ -18,11 +18,21 @@ data class SettingsUiState(
     val dryRunEnabled: Boolean = true,
     val dryRunState: String = "IDLE",
     val dryRunCooldownRemaining: Int = 0,
-    val otaEnabled: Boolean = false
+    val autoResumeMinutes: Int = 120,
+    val autoResumeRemainingMin: Int = 0,
+    val otaEnabled: Boolean = false,
+    val latestReleaseVersion: String = "",
+    val latestReleaseUrl: String = "",
+    val latestReleaseNotes: String = "",
+    val isUpdateAvailable: Boolean = false,
+    val otaStatus: String = "IDLE",
+    val isOtaUpdating: Boolean = false
 )
 
 sealed interface SettingsEvent {
     data class ToggleOta(val enabled: Boolean) : SettingsEvent
+    data class UpdateAutoResumeMinutes(val minutes: Int) : SettingsEvent
+    object InstallLatestUpdate : SettingsEvent
     object ClearFault : SettingsEvent
     object RebootHub : SettingsEvent
     object ClearMessages : SettingsEvent

@@ -32,6 +32,7 @@ import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.PowerSettingsNew
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material.icons.filled.Timer
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material.icons.filled.Wifi
@@ -50,6 +51,7 @@ import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.flosync.smarthome.R
+import com.flosync.smarthome.ui.schedule.formatTimerClock
 import com.flosync.smarthome.ui.theme.FloSyncTheme
 import com.flosync.smarthome.ui.theme.LocalFloSyncColors
 import java.util.Locale
@@ -179,6 +181,108 @@ private fun BentoDashboardContent(
             }
         }
 
+        // 2b. Active Countdown Motor Timer Banner
+        item {
+            AnimatedVisibility(
+                visible = uiState.timerActive,
+                enter = fadeIn() + expandVertically(),
+                exit = fadeOut() + shrinkVertically()
+            ) {
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(20.dp),
+                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.85f),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f))
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Timer,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Motor Timer Active",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer
+                            )
+                            Text(
+                                text = "Auto stops in ${formatTimerClock(uiState.timerRemainingSec)}",
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                        FilledTonalButton(
+                            onClick = { onEvent(DashboardEvent.CancelTimer) },
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.testTag("dashboard_cancel_timer_button")
+                        ) {
+                            Text("Cancel")
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2c. Automatic Firmware Update Available Banner (from /firmware_releases/latest)
+        item {
+            AnimatedVisibility(
+                visible = uiState.isFirmwareUpdateAvailable,
+                enter = fadeIn() + expandVertically(),
+                exit = fadeOut() + shrinkVertically()
+            ) {
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(20.dp))
+                        .clickable(onClick = onOpenDiagnostics)
+                        .testTag("dashboard_firmware_update_banner"),
+                    shape = RoundedCornerShape(20.dp),
+                    color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.85f),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.secondary.copy(alpha = 0.35f))
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.SystemUpdate,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSecondaryContainer
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Firmware Update Available",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer
+                            )
+                            Text(
+                                text = "${uiState.installedFirmwareVersion} → ${uiState.latestFirmwareVersion}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.85f)
+                            )
+                        }
+                        FilledTonalButton(
+                            onClick = onOpenDiagnostics,
+                            shape = RoundedCornerShape(12.dp)
+                        ) {
+                            Text("Update")
+                        }
+                    }
+                }
+            }
+        }
+
         // 3. Hero Fluid Tank Gauge Card
         item {
             FluidTankGaugeCard(
@@ -223,6 +327,8 @@ private fun BentoDashboardContent(
         item {
             AutoModeBentoCard(
                 isAutoMode = uiState.isAutoMode,
+                autoResumeRemainingMin = uiState.autoResumeRemainingMin,
+                autoResumeMinutes = uiState.autoResumeMinutes,
                 onToggleAutoMode = { onEvent(DashboardEvent.SetAutoMode(it)) }
             )
         }
@@ -653,6 +759,8 @@ private fun LastRunBentoCard(
 @Composable
 private fun AutoModeBentoCard(
     isAutoMode: Boolean,
+    autoResumeRemainingMin: Int,
+    autoResumeMinutes: Int,
     onToggleAutoMode: (Boolean) -> Unit
 ) {
     val colorScheme = MaterialTheme.colorScheme
@@ -665,6 +773,22 @@ private fun AutoModeBentoCard(
         animationSpec = tween(250),
         label = "auto_mode_bg"
     )
+
+    val subtitle = when {
+        isAutoMode -> stringResource(R.string.dashboard_auto_mode_on_desc)
+        autoResumeRemainingMin > 0 -> {
+            val h = autoResumeRemainingMin / 60
+            val m = autoResumeRemainingMin % 60
+            val formatted = when {
+                h > 0 && m > 0 -> "${h}h ${m}m"
+                h > 0 -> "${h}h"
+                else -> "${m}m"
+            }
+            "Manual mode • Auto resumes in $formatted"
+        }
+        autoResumeMinutes > 0 -> "Manual mode • Auto-resume timer armed"
+        else -> stringResource(R.string.dashboard_auto_mode_off_desc)
+    }
 
     Surface(
         modifier = Modifier
@@ -707,13 +831,13 @@ private fun AutoModeBentoCard(
                     color = colorScheme.onSurface
                 )
                 Text(
-                    text = if (isAutoMode) {
-                        stringResource(R.string.dashboard_auto_mode_on_desc)
-                    } else {
-                        stringResource(R.string.dashboard_auto_mode_off_desc)
-                    },
+                    text = subtitle,
                     style = MaterialTheme.typography.bodySmall,
-                    color = colorScheme.onSurfaceVariant
+                    color = if (!isAutoMode && autoResumeRemainingMin > 0) {
+                        colorScheme.primary
+                    } else {
+                        colorScheme.onSurfaceVariant
+                    }
                 )
             }
 

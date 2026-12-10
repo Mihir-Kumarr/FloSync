@@ -47,6 +47,8 @@ dependencies {
     // We need Authentication and Realtime Database
     implementation("com.google.firebase:firebase-auth")
     implementation("com.google.firebase:firebase-database")
+    // Zero-permission QR Code Scanner (Google Play Services)
+    implementation("com.google.android.gms:play-services-code-scanner:16.1.0")
     // ViewModel for Jetpack Compose
     implementation("com.github.EspressifApp:lib-esptouch-android:1.1.1")
     implementation("com.github.EspressifApp:lib-esptouch-v2-android:2.2.1")

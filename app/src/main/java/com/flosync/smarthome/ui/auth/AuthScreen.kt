@@ -20,6 +20,7 @@ import androidx.compose.material.icons.filled.Email
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Phone
+import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.Router
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
@@ -52,6 +53,7 @@ import com.flosync.smarthome.ui.theme.FloSyncTheme
 @Composable
 fun AuthScreen(
     onAuthSuccess: () -> Unit,
+    onStartHubOnboarding: () -> Unit = {},
     authViewModel: AuthViewModel = viewModel()
 ) {
     val uiState by authViewModel.uiState.collectAsState()
@@ -210,8 +212,35 @@ fun AuthScreen(
 
                 Spacer(modifier = Modifier.height(16.dp))
 
+                OutlinedButton(
+                    onClick = onStartHubOnboarding,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(52.dp)
+                        .testTag("auth_qr_signup_button"),
+                    shape = RoundedCornerShape(16.dp),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.55f))
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.QrCodeScanner,
+                        contentDescription = null,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Text(
+                        text = "New Hub? Scan QR to Sign Up",
+                        style = MaterialTheme.typography.labelLarge
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(8.dp))
+
                 AuthScreenToggler(isLoginScreen = uiState.isLoginScreen) {
-                    authViewModel.onEvent(AuthEvent.ToggleScreen)
+                    if (uiState.isLoginScreen) {
+                        onStartHubOnboarding()
+                    } else {
+                        authViewModel.onEvent(AuthEvent.ToggleScreen)
+                    }
                 }
             }
         }
