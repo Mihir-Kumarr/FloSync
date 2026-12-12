@@ -25,8 +25,37 @@ class AuthViewModel : ViewModel() {
             is AuthEvent.FullNameChanged -> _uiState.update { it.copy(fullName = event.value) }
             is AuthEvent.PhoneNumberChanged -> _uiState.update { it.copy(phoneNumber = event.value) }
             is AuthEvent.DeviceSerialChanged -> _uiState.update { it.copy(deviceSerialNumber = event.value) }
+            is AuthEvent.SendPasswordReset -> sendPasswordReset(event.email)
+            AuthEvent.ClearFeedback -> _uiState.update { it.copy(error = null, infoMessage = null) }
             is AuthEvent.ToggleScreen -> _uiState.update { it.copy(isLoginScreen = !it.isLoginScreen) }
             AuthEvent.Submit -> handleSubmit()
+        }
+    }
+
+    private fun sendPasswordReset(email: String) {
+        val trimmed = email.trim()
+        if (trimmed.isEmpty() || !android.util.Patterns.EMAIL_ADDRESS.matcher(trimmed).matches()) {
+            _uiState.update { it.copy(error = "Enter a valid email address to receive a reset link.") }
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(isSendingReset = true, error = null, infoMessage = null) }
+            try {
+                auth.sendPasswordResetEmail(trimmed).await()
+                _uiState.update {
+                    it.copy(
+                        isSendingReset = false,
+                        infoMessage = "Password reset link sent to $trimmed. Check your inbox or spam folder."
+                    )
+                }
+            } catch (e: Exception) {
+                _uiState.update {
+                    it.copy(
+                        isSendingReset = false,
+                        error = e.message ?: "Could not send password reset email."
+                    )
+                }
+            }
         }
     }
 

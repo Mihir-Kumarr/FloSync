@@ -13,12 +13,14 @@ import com.flosync.smarthome.ui.SplashScreen
 import com.flosync.smarthome.ui.auth.AuthScreen
 import com.flosync.smarthome.ui.onboarding.HubOnboardingScreen
 import com.flosync.smarthome.ui.theme.ThemeMode
+import com.flosync.smarthome.ui.wifireset.QrWifiChangeScreen
 import com.google.firebase.auth.FirebaseAuth
 
 object Routes {
     const val SPLASH_SCREEN = "splash_screen"
     const val AUTH_SCREEN = "auth_screen"
     const val HUB_ONBOARDING = "hub_onboarding"
+    const val QR_WIFI_CHANGE = "qr_wifi_change"
     const val MAIN_SCREEN = "main_screen"
 }
 
@@ -56,6 +58,9 @@ fun AppNavigation(
                 },
                 onStartHubOnboarding = {
                     navController.navigate(Routes.HUB_ONBOARDING)
+                },
+                onStartQrWifiChange = {
+                    navController.navigate(Routes.QR_WIFI_CHANGE)
                 }
             )
         }
@@ -71,10 +76,20 @@ fun AppNavigation(
                 }
             )
         }
+        composable(Routes.QR_WIFI_CHANGE) {
+            QrWifiChangeScreen(
+                onNavigateBack = {
+                    navController.popBackStack()
+                }
+            )
+        }
         composable(Routes.MAIN_SCREEN) {
             MainScreen(
                 themeMode = themeMode,
                 onThemeModeChange = onThemeModeChange,
+                onOpenQrWifiChange = {
+                    navController.navigate(Routes.QR_WIFI_CHANGE)
+                },
                 onLogout = {
                     FirebaseAuth.getInstance().signOut()
                     navController.navigate(Routes.AUTH_SCREEN) {

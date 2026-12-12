@@ -1,7 +1,10 @@
 package com.flosync.smarthome.ui.dashboard
 
-import androidx.lifecycle.ViewModel
+import android.app.Application
+import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.flosync.smarthome.alerts.FloSyncAlertNotifier
+import com.flosync.smarthome.alerts.HubAlertReading
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.database.DataSnapshot
 import com.google.firebase.database.DatabaseError
@@ -18,8 +21,10 @@ import kotlinx.coroutines.tasks.await
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.math.ceil
+import kotlin.math.roundToInt
 
-class DashboardViewModel : ViewModel() {
+class DashboardViewModel(application: Application) : AndroidViewModel(application) {
 
     private val auth: FirebaseAuth = FirebaseAuth.getInstance()
     private val database: FirebaseDatabase = FirebaseDatabase.getInstance()
@@ -37,6 +42,12 @@ class DashboardViewModel : ViewModel() {
     private var isWaitingForHubPong = false
     private val pingIntervalMs = 30_000L
     private val pongTimeoutMs = 8_000L
+
+    // Live fill session & ETA tracking (zero firmware changes required)
+    private var hasObservedInitialMotor = false
+    private var lastObservedMotorOn = false
+    private var activeFillStartMs = 0L
+    private var activeFillStartLevel = 0
 
     init {
         fetchUserAndSetupListener()
@@ -107,11 +118,13 @@ class DashboardViewModel : ViewModel() {
         deviceListener = object : ValueEventListener {
             override fun onDataChange(snapshot: DataSnapshot) {
                 val motState = snapshot.child("motState").getValue<Boolean>() ?: false
-                val waterLevel = snapshot.child("waterLevel").getValue<Int>() ?: 0
+                val waterLevel = (snapshot.child("waterLevel").getValue<Int>() ?: 0).coerceIn(0, 100)
                 val lastRun = snapshot.child("lastRunDuration").getValue<Long>() ?: 0L
                 val autoMode = snapshot.child("mode").getValue<String>() ?: "manual"
                 val hubSsid = snapshot.child("WiFi/ssid").getValue<String>() ?: "Not Connected"
-                val capacity = snapshot.child("config/tankCapacity").getValue<Int>() ?: 1000
+                val capacity = (snapshot.child("config/tankCapacity").getValue<Int>() ?: 1000).coerceAtLeast(100)
+                val minWaterLevel = (snapshot.child("config/minWaterLevel").getValue<Int>() ?: 30).coerceIn(5, 85)
+                val maxWaterLevel = (snapshot.child("config/maxWaterLevel").getValue<Int>() ?: 90).coerceIn(15, 100)
                 val dryRunEnabled = snapshot.child("config/dryRunEnabled").getValue<Boolean>() ?: true
 
                 val hubConnection = snapshot.child("connectionTest").getValue<String>() ?: ""
@@ -128,9 +141,10 @@ class DashboardViewModel : ViewModel() {
                 val timerRemainingSec = snapshot.child("timer/remainingSec").getValue<Int>() ?: 0
                 val installedFw = snapshot.child("firmwareVersion").getValue<String>().orEmpty().trim()
 
+                var resolvedHubStatus = _uiState.value.hubStatus
                 if (hubConnection == "PONG") {
                     isWaitingForHubPong = false
-                    _uiState.update { it.copy(hubStatus = "Online") }
+                    resolvedHubStatus = "Online"
                 }
 
                 val resolvedSensorStatus = when {
@@ -141,6 +155,25 @@ class DashboardViewModel : ViewModel() {
                     else -> "Offline"
                 }
 
+                // Track live pump fill session & record completed cycles for Analytics
+                trackFillSession(
+                    isMotorOn = motState,
+                    waterLevel = waterLevel,
+                    tankCapacity = capacity,
+                    lastRunDuration = lastRun,
+                    minLevel = minWaterLevel,
+                    maxLevel = maxWaterLevel
+                )
+
+                val etaMin = computeEstimatedMinutesToFull(
+                    isMotorOn = motState,
+                    sensorStatus = resolvedSensorStatus,
+                    waterLevel = waterLevel,
+                    minLevel = minWaterLevel,
+                    maxLevel = maxWaterLevel,
+                    lastRunDuration = lastRun
+                )
+
                 val updateAvailable = latestReleaseVersion.isNotBlank() &&
                     latestReleaseUrl.isNotBlank() &&
                     installedFw.isNotBlank() &&
@@ -149,6 +182,7 @@ class DashboardViewModel : ViewModel() {
 
                 _uiState.update {
                     it.copy(
+                        hubStatus = resolvedHubStatus,
                         isMotorOn = motState,
                         waterLevel = waterLevel,
                         sensorStatus = resolvedSensorStatus,
@@ -156,6 +190,9 @@ class DashboardViewModel : ViewModel() {
                         isAutoMode = autoMode.equals("auto", ignoreCase = true),
                         hubWifiSsid = hubSsid,
                         tankCapacity = capacity,
+                        minWaterLevel = minWaterLevel,
+                        maxWaterLevel = maxWaterLevel,
+                        estimatedMinutesToFull = etaMin,
                         fault = fault,
                         faultReason = faultReason,
                         dryRunEnabled = dryRunEnabled,
@@ -170,6 +207,21 @@ class DashboardViewModel : ViewModel() {
                         isFirmwareUpdateAvailable = updateAvailable
                     )
                 }
+
+                FloSyncAlertNotifier.evaluateAndNotify(
+                    getApplication(),
+                    HubAlertReading(
+                        waterLevel = waterLevel,
+                        minWaterLevel = minWaterLevel,
+                        maxWaterLevel = maxWaterLevel,
+                        isMotorOn = motState,
+                        isHubOnline = resolvedHubStatus.equals("Online", ignoreCase = true),
+                        isFault = fault,
+                        faultReason = faultReason,
+                        dryRunState = dryRunState,
+                        sensorStatus = resolvedSensorStatus
+                    )
+                )
             }
 
             override fun onCancelled(error: DatabaseError) {
@@ -193,6 +245,113 @@ class DashboardViewModel : ViewModel() {
         startConnectionChecker(path)
     }
 
+    private fun trackFillSession(
+        isMotorOn: Boolean,
+        waterLevel: Int,
+        tankCapacity: Int,
+        lastRunDuration: Long,
+        minLevel: Int,
+        maxLevel: Int
+    ) {
+        val now = System.currentTimeMillis()
+        if (!hasObservedInitialMotor) {
+            hasObservedInitialMotor = true
+            lastObservedMotorOn = isMotorOn
+            if (isMotorOn) {
+                activeFillStartMs = now
+                activeFillStartLevel = waterLevel
+            }
+            return
+        }
+
+        if (isMotorOn && !lastObservedMotorOn) {
+            activeFillStartMs = now
+            activeFillStartLevel = waterLevel
+        } else if (!isMotorOn && lastObservedMotorOn) {
+            val elapsedSec = if (activeFillStartMs > 0L) {
+                ((now - activeFillStartMs) / 1000L).coerceAtLeast(1L)
+            } else {
+                lastRunDuration.coerceAtLeast(1L)
+            }
+
+            if (elapsedSec >= 5L) {
+                val pctGain = (waterLevel - activeFillStartLevel).coerceAtLeast(0)
+                val litersPumped = if (pctGain > 0) {
+                    ((pctGain / 100.0) * tankCapacity).roundToInt()
+                } else {
+                    val span = (maxLevel - minLevel).coerceAtLeast(15)
+                    val baselineSec = if (lastRunDuration in 20L..7200L) lastRunDuration else 480L
+                    val approxPct = (elapsedSec.toDouble() / baselineSec.toDouble()) * span
+                    ((approxPct / 100.0) * tankCapacity).roundToInt().coerceIn(5, tankCapacity)
+                }
+                recordFillSessionToCloud(
+                    timestampMs = now,
+                    durationSec = elapsedSec,
+                    litersPumped = litersPumped,
+                    startLevel = activeFillStartLevel,
+                    endLevel = waterLevel
+                )
+            }
+            activeFillStartMs = 0L
+        }
+        lastObservedMotorOn = isMotorOn
+    }
+
+    private fun computeEstimatedMinutesToFull(
+        isMotorOn: Boolean,
+        sensorStatus: String,
+        waterLevel: Int,
+        minLevel: Int,
+        maxLevel: Int,
+        lastRunDuration: Long
+    ): Int? {
+        if (!isMotorOn || !sensorStatus.equals("online", ignoreCase = true)) return null
+        val targetLevel = maxLevel.coerceIn(50, 100)
+        val remainingPct = targetLevel - waterLevel
+        if (remainingPct <= 0) return null
+
+        // 1. Prefer live observed rate during this active fill session
+        if (activeFillStartMs > 0L) {
+            val elapsedMin = (System.currentTimeMillis() - activeFillStartMs) / 60_000.0
+            val gainedPct = waterLevel - activeFillStartLevel
+            if (elapsedMin >= 0.25 && gainedPct >= 2) {
+                val pctPerMin = gainedPct / elapsedMin
+                if (pctPerMin > 0.1) {
+                    return ceil(remainingPct / pctPerMin).toInt().coerceIn(1, 180)
+                }
+            }
+        }
+
+        // 2. Fallback to Hub's lastRunDuration over calibrated fill span
+        if (lastRunDuration in 20L..7200L) {
+            val spanPct = (targetLevel - minLevel).coerceAtLeast(15)
+            val pctPerMin = spanPct / (lastRunDuration / 60.0)
+            if (pctPerMin > 0.1) {
+                return ceil(remainingPct / pctPerMin).toInt().coerceIn(1, 180)
+            }
+        }
+
+        return null
+    }
+
+    private fun recordFillSessionToCloud(
+        timestampMs: Long,
+        durationSec: Long,
+        litersPumped: Int,
+        startLevel: Int,
+        endLevel: Int
+    ) {
+        val path = devicePath ?: return
+        val payload = mapOf(
+            "timestampMs" to timestampMs,
+            "durationSec" to durationSec,
+            "litersPumped" to litersPumped,
+            "startLevel" to startLevel,
+            "endLevel" to endLevel
+        )
+        database.getReference(path).child("analytics_sessions").push().setValue(payload)
+    }
+
     private fun startConnectionChecker(path: String) {
         val connectionTestRef = database.getReference(path).child("connectionTest")
 
@@ -205,6 +364,21 @@ class DashboardViewModel : ViewModel() {
 
                 if (isWaitingForHubPong) {
                     _uiState.update { it.copy(hubStatus = "Offline") }
+                    val s = _uiState.value
+                    FloSyncAlertNotifier.evaluateAndNotify(
+                        getApplication(),
+                        HubAlertReading(
+                            waterLevel = s.waterLevel,
+                            minWaterLevel = s.minWaterLevel,
+                            maxWaterLevel = s.maxWaterLevel,
+                            isMotorOn = s.isMotorOn,
+                            isHubOnline = false,
+                            isFault = s.fault,
+                            faultReason = s.faultReason,
+                            dryRunState = s.dryRunState,
+                            sensorStatus = s.sensorStatus
+                        )
+                    )
                 }
 
                 delay(pingIntervalMs - pongTimeoutMs)
@@ -254,7 +428,6 @@ class DashboardViewModel : ViewModel() {
             viewModelScope.launch {
                 val newState = !uiState.value.isMotorOn
                 val action = if (newState) "START" else "STOP"
-                // Never turn off Auto Mode on manual motor toggle — Hub applies a safe temporary override
                 database.getReference(path).child("motState").setValue(newState).await()
                 writeLog("Manual command: $action (Auto mode preserved)")
             }

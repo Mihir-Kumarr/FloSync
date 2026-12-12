@@ -51,6 +51,12 @@ class MainViewModel : ViewModel() {
         auth.addAuthStateListener(authListener)
     }
 
+    fun refreshUserProfile() {
+        val user = auth.currentUser ?: return
+        _userEmail.value = user.email ?: ""
+        fetchInitialData(user.uid)
+    }
+
     private fun fetchInitialData(uid: String) {
         viewModelScope.launch {
             try {

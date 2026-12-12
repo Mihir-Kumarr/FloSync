@@ -4,16 +4,24 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Logout
 import androidx.compose.material.icons.automirrored.filled.ReceiptLong
 import androidx.compose.material.icons.automirrored.outlined.ReceiptLong
+import androidx.compose.material.icons.filled.BarChart
 import androidx.compose.material.icons.filled.Dashboard
 import androidx.compose.material.icons.filled.Group
+import androidx.compose.material.icons.filled.ManageAccounts
+import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.Router
 import androidx.compose.material.icons.filled.Schedule
+import androidx.compose.material.icons.filled.SettingsRemote
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.WifiTethering
+import androidx.compose.material.icons.outlined.BarChart
 import androidx.compose.material.icons.outlined.Dashboard
 import androidx.compose.material.icons.outlined.Group
+import androidx.compose.material.icons.outlined.ManageAccounts
+import androidx.compose.material.icons.outlined.NotificationsActive
 import androidx.compose.material.icons.outlined.Router
 import androidx.compose.material.icons.outlined.Schedule
+import androidx.compose.material.icons.outlined.SettingsRemote
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material.icons.outlined.WifiTethering
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -31,11 +39,25 @@ sealed class DrawerNavItem(
         title = "Dashboard"
     )
 
+    object Analytics : DrawerNavItem(
+        route = "analytics",
+        icon = Icons.Filled.BarChart,
+        unselectedIcon = Icons.Outlined.BarChart,
+        title = "Usage Analytics"
+    )
+
     object Scheduler : DrawerNavItem(
         route = "scheduler",
         icon = Icons.Filled.Schedule,
         unselectedIcon = Icons.Outlined.Schedule,
         title = "Timer & Scheduler"
+    )
+
+    object Alerts : DrawerNavItem(
+        route = "alerts",
+        icon = Icons.Filled.NotificationsActive,
+        unselectedIcon = Icons.Outlined.NotificationsActive,
+        title = "Alerts & Notifications"
     )
 
     object Logs : DrawerNavItem(
@@ -45,11 +67,11 @@ sealed class DrawerNavItem(
         title = "Activity Logs"
     )
 
-    object Users : DrawerNavItem(
-        route = "users",
-        icon = Icons.Filled.Group,
-        unselectedIcon = Icons.Outlined.Group,
-        title = "User Management"
+    object LocalControl : DrawerNavItem(
+        route = "local_control",
+        icon = Icons.Filled.SettingsRemote,
+        unselectedIcon = Icons.Outlined.SettingsRemote,
+        title = "Offline Local Control"
     )
 
     object Settings : DrawerNavItem(
@@ -64,6 +86,20 @@ sealed class DrawerNavItem(
         icon = Icons.Filled.Tune,
         unselectedIcon = Icons.Outlined.Tune,
         title = "Calibration & Safety"
+    )
+
+    object Users : DrawerNavItem(
+        route = "users",
+        icon = Icons.Filled.Group,
+        unselectedIcon = Icons.Outlined.Group,
+        title = "User Management"
+    )
+
+    object Account : DrawerNavItem(
+        route = "account",
+        icon = Icons.Filled.ManageAccounts,
+        unselectedIcon = Icons.Outlined.ManageAccounts,
+        title = "Account & Profile"
     )
 
     object SmartConfig : DrawerNavItem(

@@ -14,6 +14,7 @@ import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.WaterDrop
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.rememberCoroutineScope
@@ -21,6 +22,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -35,10 +37,17 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.flosync.smarthome.R
+import com.flosync.smarthome.alerts.AlertPreferences
+import com.flosync.smarthome.alerts.AlertsScreen
+import com.flosync.smarthome.alerts.FloSyncAlertNotifier
+import com.flosync.smarthome.alerts.HubStatusAlertWorker
+import com.flosync.smarthome.ui.account.AccountScreen
+import com.flosync.smarthome.ui.analytics.AnalyticsScreen
 import com.flosync.smarthome.ui.calibration.CalibrationScreen
 import com.flosync.smarthome.ui.common.AppBackground
 import com.flosync.smarthome.ui.common.FloSyncBrandLockup
 import com.flosync.smarthome.ui.dashboard.DashboardScreen
+import com.flosync.smarthome.ui.localcontrol.LocalControlScreen
 import com.flosync.smarthome.ui.logs.LogsScreen
 import com.flosync.smarthome.ui.navigation.DrawerNavItem
 import com.flosync.smarthome.ui.schedule.ScheduleScreen
@@ -52,28 +61,39 @@ import kotlinx.coroutines.launch
 @Composable
 fun MainScreen(
     onLogout: () -> Unit,
+    onOpenQrWifiChange: () -> Unit = {},
     themeMode: ThemeMode = ThemeMode.SYSTEM,
     onThemeModeChange: (ThemeMode) -> Unit = {},
     mainViewModel: MainViewModel = viewModel()
 ) {
+    val context = LocalContext.current
     val navController = rememberNavController()
     val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
     val scope = rememberCoroutineScope()
     val navBackStackEntry by navController.currentBackStackEntryAsState()
     val currentDestination = navBackStackEntry?.destination
 
+    LaunchedEffect(Unit) {
+        FloSyncAlertNotifier.ensureChannels(context)
+        HubStatusAlertWorker.schedule(context)
+    }
+
     val userName by mainViewModel.userName.collectAsState()
     val userEmail by mainViewModel.userEmail.collectAsState()
 
     val monitorItems = listOf(
         DrawerNavItem.Dashboard,
+        DrawerNavItem.Analytics,
         DrawerNavItem.Scheduler,
+        DrawerNavItem.Alerts,
         DrawerNavItem.Logs
     )
     val hardwareItems = listOf(
-        DrawerNavItem.Users,
+        DrawerNavItem.LocalControl,
         DrawerNavItem.Settings,
         DrawerNavItem.DeviceCalibration,
+        DrawerNavItem.Users,
+        DrawerNavItem.Account,
         DrawerNavItem.SmartConfig
     )
     val allItems = monitorItems + hardwareItems
@@ -203,6 +223,8 @@ fun MainScreen(
                         selected = false,
                         onClick = {
                             scope.launch { drawerState.close() }
+                            HubStatusAlertWorker.cancel(context)
+                            AlertPreferences(context).clearSnapshot()
                             onLogout()
                         },
                         modifier = Modifier
@@ -281,14 +303,32 @@ fun MainScreen(
                                     navController.navigate(DrawerNavItem.Settings.route) {
                                         launchSingleTop = true
                                     }
+                                },
+                                onNavigateToLocalControl = {
+                                    navController.navigate(DrawerNavItem.LocalControl.route) {
+                                        launchSingleTop = true
+                                    }
+                                },
+                                onNavigateToAlerts = {
+                                    navController.navigate(DrawerNavItem.Alerts.route) {
+                                        launchSingleTop = true
+                                    }
                                 }
                             )
                         }
+                        composable(DrawerNavItem.Analytics.route) { AnalyticsScreen() }
                         composable(DrawerNavItem.Scheduler.route) { ScheduleScreen() }
+                        composable(DrawerNavItem.Alerts.route) { AlertsScreen() }
                         composable(DrawerNavItem.Logs.route) { LogsScreen() }
+                        composable(DrawerNavItem.LocalControl.route) { LocalControlScreen() }
                         composable(DrawerNavItem.Users.route) { UsersScreen() }
-                        composable(DrawerNavItem.Settings.route) { SettingsScreen() }
+                        composable(DrawerNavItem.Settings.route) {
+                            SettingsScreen(onOpenQrWifiChange = onOpenQrWifiChange)
+                        }
                         composable(DrawerNavItem.DeviceCalibration.route) { CalibrationScreen() }
+                        composable(DrawerNavItem.Account.route) {
+                            AccountScreen(onProfileUpdated = { mainViewModel.refreshUserProfile() })
+                        }
                         composable(DrawerNavItem.SmartConfig.route) { SmartConfigScreen() }
                     }
                 }

@@ -24,6 +24,7 @@ import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.Router
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.material.icons.filled.WifiPassword
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -54,10 +55,12 @@ import com.flosync.smarthome.ui.theme.FloSyncTheme
 fun AuthScreen(
     onAuthSuccess: () -> Unit,
     onStartHubOnboarding: () -> Unit = {},
+    onStartQrWifiChange: () -> Unit = {},
     authViewModel: AuthViewModel = viewModel()
 ) {
     val uiState by authViewModel.uiState.collectAsState()
     val context = LocalContext.current
+    var showForgotPasswordDialog by remember { mutableStateOf(false) }
 
     LaunchedEffect(uiState.isAuthenticated) {
         if (uiState.isAuthenticated) {
@@ -68,7 +71,27 @@ fun AuthScreen(
     LaunchedEffect(uiState.error) {
         uiState.error?.let {
             Toast.makeText(context, it, Toast.LENGTH_LONG).show()
+            authViewModel.onEvent(AuthEvent.ClearFeedback)
         }
+    }
+
+    LaunchedEffect(uiState.infoMessage) {
+        uiState.infoMessage?.let {
+            Toast.makeText(context, it, Toast.LENGTH_LONG).show()
+            authViewModel.onEvent(AuthEvent.ClearFeedback)
+        }
+    }
+
+    if (showForgotPasswordDialog) {
+        ForgotPasswordDialog(
+            initialEmail = uiState.emailOrPhone,
+            isSending = uiState.isSendingReset,
+            onDismiss = { showForgotPasswordDialog = false },
+            onSendReset = { email ->
+                authViewModel.onEvent(AuthEvent.SendPasswordReset(email))
+                showForgotPasswordDialog = false
+            }
+        )
     }
 
     AppBackground {
@@ -175,7 +198,27 @@ fun AuthScreen(
                             testTag = "auth_password_input"
                         )
 
-                        Spacer(modifier = Modifier.height(6.dp))
+                        if (uiState.isLoginScreen) {
+                            Box(
+                                modifier = Modifier.fillMaxWidth(),
+                                contentAlignment = Alignment.CenterEnd
+                            ) {
+                                TextButton(
+                                    onClick = { showForgotPasswordDialog = true },
+                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+                                    modifier = Modifier.testTag("auth_forgot_password_button")
+                                ) {
+                                    Text(
+                                        text = "Forgot Password?",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                }
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(2.dp))
 
                         Button(
                             onClick = { authViewModel.onEvent(AuthEvent.Submit) },
@@ -229,6 +272,28 @@ fun AuthScreen(
                     Spacer(modifier = Modifier.width(10.dp))
                     Text(
                         text = "New Hub? Scan QR to Sign Up",
+                        style = MaterialTheme.typography.labelLarge
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
+
+                FilledTonalButton(
+                    onClick = onStartQrWifiChange,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("auth_qr_wifi_change_button"),
+                    shape = RoundedCornerShape(16.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.WifiPassword,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "Change Hub Wi-Fi via QR",
                         style = MaterialTheme.typography.labelLarge
                     )
                 }
@@ -330,6 +395,60 @@ private fun AuthTextField(
         keyboardOptions = KeyboardOptions(
             keyboardType = if (isPassword) KeyboardType.Password else keyboardType
         )
+    )
+}
+
+@Composable
+private fun ForgotPasswordDialog(
+    initialEmail: String,
+    isSending: Boolean,
+    onDismiss: () -> Unit,
+    onSendReset: (String) -> Unit
+) {
+    var email by remember { mutableStateOf(initialEmail) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        icon = {
+            Icon(
+                imageVector = Icons.Filled.Email,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary
+            )
+        },
+        title = { Text("Reset Password", style = MaterialTheme.typography.headlineSmall) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text(
+                    text = "Enter your registered FloSync email and we'll send a password reset link.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                OutlinedTextField(
+                    value = email,
+                    onValueChange = { email = it },
+                    label = { Text("Email Address") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("forgot_password_email_input")
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onSendReset(email) },
+                enabled = !isSending && email.isNotBlank(),
+                modifier = Modifier.testTag("forgot_password_send_button")
+            ) {
+                Text(if (isSending) "Sending..." else "Send Reset Link")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        }
     )
 }
 

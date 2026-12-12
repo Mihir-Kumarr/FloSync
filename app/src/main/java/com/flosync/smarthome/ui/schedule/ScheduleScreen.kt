@@ -28,7 +28,9 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -45,6 +47,7 @@ fun ScheduleScreen(
 ) {
     val uiState by scheduleViewModel.uiState.collectAsState()
     val context = LocalContext.current
+    val haptic = LocalHapticFeedback.current
 
     var editingSchedule by remember { mutableStateOf<MotorSchedule?>(null) }
 
@@ -197,12 +200,14 @@ fun ScheduleScreen(
                     ScheduleItemCard(
                         schedule = schedule,
                         onToggle = { enabled ->
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             scheduleViewModel.onEvent(
                                 ScheduleEvent.ToggleScheduleEnabled(schedule.slotIndex, enabled)
                             )
                         },
                         onEdit = { editingSchedule = schedule },
                         onDelete = {
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                             scheduleViewModel.onEvent(ScheduleEvent.DeleteSchedule(schedule.slotIndex))
                         }
                     )
@@ -218,6 +223,7 @@ private fun CountdownTimerCard(
     onEvent: (ScheduleEvent) -> Unit
 ) {
     val colorScheme = MaterialTheme.colorScheme
+    val haptic = LocalHapticFeedback.current
 
     Surface(
         modifier = Modifier.fillMaxWidth(),
@@ -302,7 +308,10 @@ private fun CountdownTimerCard(
                         color = colorScheme.onSurface
                     )
                     Button(
-                        onClick = { onEvent(ScheduleEvent.CancelTimer) },
+                        onClick = {
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            onEvent(ScheduleEvent.CancelTimer)
+                        },
                         shape = RoundedCornerShape(14.dp),
                         colors = ButtonDefaults.buttonColors(
                             containerColor = colorScheme.error,
@@ -384,7 +393,10 @@ private fun CountdownTimerCard(
                 }
 
                 Button(
-                    onClick = { onEvent(ScheduleEvent.StartTimer) },
+                    onClick = {
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        onEvent(ScheduleEvent.StartTimer)
+                    },
                     enabled = !uiState.isFaultActive && (uiState.customDurationInput.toIntOrNull() ?: 0) >= 1,
                     shape = RoundedCornerShape(14.dp),
                     modifier = Modifier

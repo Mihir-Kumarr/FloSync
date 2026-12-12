@@ -1,5 +1,6 @@
 package com.flosync.smarthome.ui.dashboard
 
+import android.os.Build
 import android.widget.Toast
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
@@ -28,6 +29,7 @@ import androidx.compose.material.icons.filled.AutoMode
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.HourglassTop
+import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.PowerSettingsNew
@@ -36,13 +38,16 @@ import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material.icons.filled.Timer
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material.icons.filled.Wifi
+import androidx.compose.material.icons.filled.WifiTethering
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -51,6 +56,7 @@ import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.flosync.smarthome.R
+import com.flosync.smarthome.alerts.FloSyncAlertNotifier
 import com.flosync.smarthome.ui.schedule.formatTimerClock
 import com.flosync.smarthome.ui.theme.FloSyncTheme
 import com.flosync.smarthome.ui.theme.LocalFloSyncColors
@@ -59,9 +65,12 @@ import java.util.Locale
 @Composable
 fun DashboardScreen(
     dashboardViewModel: DashboardViewModel = viewModel(),
-    onNavigateToSettings: () -> Unit
+    onNavigateToSettings: () -> Unit,
+    onNavigateToLocalControl: () -> Unit = {},
+    onNavigateToAlerts: () -> Unit = {}
 ) {
     val uiState by dashboardViewModel.uiState.collectAsState()
+    val haptic = LocalHapticFeedback.current
     var showResetConfirmDialog by remember { mutableStateOf(false) }
 
     if (uiState.isWifiSheetVisible) {
@@ -102,6 +111,7 @@ fun DashboardScreen(
             confirmButton = {
                 Button(
                     onClick = {
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                         showResetConfirmDialog = false
                         dashboardViewModel.onEvent(DashboardEvent.ResetDevice)
                     },
@@ -133,7 +143,9 @@ fun DashboardScreen(
             uiState = uiState,
             onEvent = dashboardViewModel::onEvent,
             onRequestReset = { showResetConfirmDialog = true },
-            onOpenDiagnostics = onNavigateToSettings
+            onOpenDiagnostics = onNavigateToSettings,
+            onOpenLocalControl = onNavigateToLocalControl,
+            onOpenAlerts = onNavigateToAlerts
         )
     }
 }
@@ -143,10 +155,17 @@ private fun BentoDashboardContent(
     uiState: DashboardUiState,
     onEvent: (DashboardEvent) -> Unit,
     onRequestReset: () -> Unit,
-    onOpenDiagnostics: () -> Unit
+    onOpenDiagnostics: () -> Unit,
+    onOpenLocalControl: () -> Unit = {},
+    onOpenAlerts: () -> Unit = {}
 ) {
+    val context = LocalContext.current
+    val haptic = LocalHapticFeedback.current
     val isCooldown = uiState.dryRunState.equals("COOLDOWN", ignoreCase = true)
     val isFaultActive = uiState.fault || uiState.dryRunState.equals("FAULT", ignoreCase = true)
+    val isHubOffline = uiState.hubStatus.equals("Offline", ignoreCase = true)
+    val showAlertsPrompt = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+        !FloSyncAlertNotifier.hasNotificationPermission(context)
 
     LazyColumn(
         modifier = Modifier
@@ -164,6 +183,102 @@ private fun BentoDashboardContent(
             )
         }
 
+        // 1b. Inline Offline Local AP Control CTA when Hub is Offline
+        item {
+            AnimatedVisibility(
+                visible = isHubOffline,
+                enter = fadeIn() + expandVertically(),
+                exit = fadeOut() + shrinkVertically()
+            ) {
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(20.dp))
+                        .clickable(onClick = onOpenLocalControl)
+                        .testTag("dashboard_offline_local_ap_banner"),
+                    shape = RoundedCornerShape(20.dp),
+                    color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.85f),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.tertiary.copy(alpha = 0.35f))
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.WifiTethering,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onTertiaryContainer
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Hub Offline? Control Locally",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onTertiaryContainer
+                            )
+                            Text(
+                                text = "Connect directly via Hub AP (192.168.4.1) without internet",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onTertiaryContainer.copy(alpha = 0.85f)
+                            )
+                        }
+                        FilledTonalButton(
+                            onClick = onOpenLocalControl,
+                            shape = RoundedCornerShape(12.dp)
+                        ) {
+                            Text("Open")
+                        }
+                    }
+                }
+            }
+        }
+
+        // 1c. Compact Notification Enable Banner on Android 13+ when not yet granted
+        if (showAlertsPrompt) {
+            item {
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(18.dp))
+                        .clickable(onClick = onOpenAlerts)
+                        .testTag("dashboard_enable_alerts_banner"),
+                    shape = RoundedCornerShape(18.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.NotificationsActive,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Text(
+                            text = "Enable real-time tank, fault & pump alerts",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Text(
+                            text = "Set Up",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.primary,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+            }
+        }
+
         // 2. Animated Dry Run Cooldown / Fault Protection Alert Banner
         item {
             AnimatedVisibility(
@@ -176,7 +291,10 @@ private fun BentoDashboardContent(
                     isCooldown = isCooldown,
                     faultReason = uiState.faultReason,
                     cooldownRemainingSec = uiState.dryRunCooldownRemaining,
-                    onClearFault = { onEvent(DashboardEvent.ClearFault) }
+                    onClearFault = {
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        onEvent(DashboardEvent.ClearFault)
+                    }
                 )
             }
         }
@@ -220,7 +338,10 @@ private fun BentoDashboardContent(
                             )
                         }
                         FilledTonalButton(
-                            onClick = { onEvent(DashboardEvent.CancelTimer) },
+                            onClick = {
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                onEvent(DashboardEvent.CancelTimer)
+                            },
                             shape = RoundedCornerShape(12.dp),
                             modifier = Modifier.testTag("dashboard_cancel_timer_button")
                         ) {
@@ -291,7 +412,8 @@ private fun BentoDashboardContent(
                 isMotorOn = uiState.isMotorOn,
                 sensorStatus = uiState.sensorStatus,
                 dryRunEnabled = uiState.dryRunEnabled,
-                dryRunState = uiState.dryRunState
+                dryRunState = uiState.dryRunState,
+                estimatedMinutesToFull = uiState.estimatedMinutesToFull
             )
         }
 
@@ -307,7 +429,10 @@ private fun BentoDashboardContent(
                     isMotorOn = uiState.isMotorOn,
                     hubStatus = uiState.hubStatus,
                     isFaultLocked = isFaultActive,
-                    onToggleMotor = { onEvent(DashboardEvent.ToggleMotorState) },
+                    onToggleMotor = {
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        onEvent(DashboardEvent.ToggleMotorState)
+                    },
                     modifier = Modifier
                         .weight(1.25f)
                         .fillMaxHeight()
@@ -329,7 +454,10 @@ private fun BentoDashboardContent(
                 isAutoMode = uiState.isAutoMode,
                 autoResumeRemainingMin = uiState.autoResumeRemainingMin,
                 autoResumeMinutes = uiState.autoResumeMinutes,
-                onToggleAutoMode = { onEvent(DashboardEvent.SetAutoMode(it)) }
+                onToggleAutoMode = { enabled ->
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    onEvent(DashboardEvent.SetAutoMode(enabled))
+                }
             )
         }
 

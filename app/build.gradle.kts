@@ -57,6 +57,7 @@ dependencies {
     implementation("com.github.EspressifApp:lib-esptouch-android:1.1.1")
     implementation("com.github.EspressifApp:lib-esptouch-v2-android:2.2.1")
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.0")
+    implementation("androidx.work:work-runtime-ktx:2.10.0")
     implementation("androidx.compose.material:material-icons-core:1.7.8") // Or the latest version
     implementation("androidx.compose.material:material-icons-extended:1.7.8")
 //    implementation("androidx.compose.material:material-icons-core:1.6.8")

@@ -20,6 +20,7 @@ import androidx.compose.material.icons.filled.Sensors
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material.icons.filled.Wifi
+import androidx.compose.material.icons.filled.WifiPassword
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -35,6 +36,7 @@ import com.flosync.smarthome.ui.theme.LocalFloSyncColors
 
 @Composable
 fun SettingsScreen(
+    onOpenQrWifiChange: () -> Unit = {},
     settingsViewModel: SettingsViewModel = viewModel()
 ) {
     val uiState by settingsViewModel.uiState.collectAsState()
@@ -654,6 +656,23 @@ fun SettingsScreen(
                     }
 
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
+
+                    OutlinedButton(
+                        onClick = onOpenQrWifiChange,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("diagnostics_qr_wifi_change_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.WifiPassword,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Update Hub Wi-Fi via QR", style = MaterialTheme.typography.labelLarge)
+                    }
 
                     FilledTonalButton(
                         onClick = { showRebootConfirmDialog = true },

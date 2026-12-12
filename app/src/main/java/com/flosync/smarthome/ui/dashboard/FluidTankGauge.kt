@@ -3,12 +3,13 @@ package com.flosync.smarthome.ui.dashboard
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -62,6 +63,7 @@ fun FluidTankGaugeCard(
     sensorStatus: String,
     dryRunEnabled: Boolean = true,
     dryRunState: String = "IDLE",
+    estimatedMinutesToFull: Int? = null,
     modifier: Modifier = Modifier
 ) {
     val isSensorOnline = sensorStatus.equals("online", ignoreCase = true)
@@ -77,7 +79,10 @@ fun FluidTankGaugeCard(
     LaunchedEffect(clampedPercent, isSensorOnline) {
         animatedProgress.animateTo(
             targetValue = if (isSensorOnline) clampedPercent / 100f else 0f,
-            animationSpec = tween(durationMillis = 1000, easing = FastOutSlowInEasing)
+            animationSpec = spring(
+                dampingRatio = 0.72f,
+                stiffness = Spring.StiffnessLow
+            )
         )
     }
 
@@ -87,12 +92,21 @@ fun FluidTankGaugeCard(
         targetValue = (2.0 * PI).toFloat(),
         animationSpec = infiniteRepeatable(
             animation = tween(
-                durationMillis = if (isMotorOn) 2100 else 4200,
+                durationMillis = if (isMotorOn) 1900 else 4200,
                 easing = LinearEasing
             ),
             repeatMode = RepeatMode.Restart
         ),
         label = "wave_phase"
+    )
+    val bubblePhase by infiniteTransition.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 2600, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "bubble_phase"
     )
 
     val borderColor by animateColorAsState(
@@ -303,6 +317,33 @@ fun FluidTankGaugeCard(
                                     endY = tankBottom
                                 )
                             )
+
+                            // Rising micro-bubbles when motor is actively pumping
+                            if (isMotorOn && animatedProgress.value > 0.12f) {
+                                val waterHeight = (tankBottom - fillY).coerceAtLeast(1f)
+                                val bubbleSeeds = listOf(
+                                    Triple(0.20f, 0.00f, 3.2f),
+                                    Triple(0.38f, 0.31f, 2.4f),
+                                    Triple(0.55f, 0.62f, 3.8f),
+                                    Triple(0.72f, 0.18f, 2.6f),
+                                    Triple(0.83f, 0.77f, 2.2f),
+                                    Triple(0.46f, 0.48f, 2.8f)
+                                )
+                                bubbleSeeds.forEach { (xFrac, offset, radiusDp) ->
+                                    val t = (bubblePhase + offset) % 1f
+                                    val bx = startX + (wavelength * xFrac) +
+                                        sin((t * 2.0 * PI) + offset * 6.0).toFloat() * 5.dp.toPx()
+                                    val by = tankBottom - (t * waterHeight * 0.92f)
+                                    val fadeAlpha = (1f - t).coerceIn(0.15f, 0.55f)
+                                    if (by > fillY + 6.dp.toPx()) {
+                                        drawCircle(
+                                            color = Color.White.copy(alpha = fadeAlpha),
+                                            radius = radiusDp.dp.toPx(),
+                                            center = Offset(bx, by)
+                                        )
+                                    }
+                                }
+                            }
                         } else {
                             drawPath(
                                 path = frontWavePath,
@@ -349,29 +390,44 @@ fun FluidTankGaugeCard(
                             enter = fadeIn(tween(300)) + scaleIn(tween(300)),
                             exit = fadeOut(tween(250)) + scaleOut(tween(250))
                         ) {
-                            Surface(
-                                modifier = Modifier.padding(top = 6.dp),
-                                shape = RoundedCornerShape(50),
-                                color = semanticColors.onlineContainer
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
                             ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                Surface(
+                                    modifier = Modifier.padding(top = 6.dp),
+                                    shape = RoundedCornerShape(50),
+                                    color = semanticColors.onlineContainer
                                 ) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(7.dp)
-                                            .clip(CircleShape)
-                                            .background(semanticColors.online)
-                                    )
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(7.dp)
+                                                .clip(CircleShape)
+                                                .background(semanticColors.online)
+                                        )
+                                        Text(
+                                            text = stringResource(R.string.dashboard_pumping_active),
+                                            style = MaterialTheme.typography.labelSmall.copy(
+                                                fontWeight = FontWeight.Bold,
+                                                letterSpacing = 0.8.sp
+                                            ),
+                                            color = semanticColors.onOnlineContainer
+                                        )
+                                    }
+                                }
+
+                                if (isSensorOnline && estimatedMinutesToFull != null && estimatedMinutesToFull > 0) {
                                     Text(
-                                        text = stringResource(R.string.dashboard_pumping_active),
-                                        style = MaterialTheme.typography.labelSmall.copy(
-                                            fontWeight = FontWeight.Bold,
-                                            letterSpacing = 0.8.sp
-                                        ),
-                                        color = semanticColors.onOnlineContainer
+                                        text = "Est. full in ~$estimatedMinutesToFull min",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = colorScheme.primary,
+                                        modifier = Modifier.testTag("tank_eta_label")
                                     )
                                 }
                             }

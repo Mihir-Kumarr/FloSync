@@ -30,6 +30,27 @@ data class HubApStatus(
     val isClaimed: Boolean
 )
 
+data class HubApFullStatus(
+    val serialNumber: String = "",
+    val deviceId: String = "",
+    val hardwareRevision: String = "",
+    val firmwareVersion: String = "",
+    val wifiSsid: String = "",
+    val ipAddress: String = "",
+    val waterLevel: Int = 0,
+    val distanceCm: Int = -1,
+    val tankCapacity: Int = 1000,
+    val isAutoMode: Boolean = true,
+    val isMotorOn: Boolean = false,
+    val sensorStatus: String = "Offline",
+    val isFault: Boolean = false,
+    val faultReason: String = "NONE",
+    val dryRunState: String = "IDLE",
+    val dryRunCooldownSec: Int = 0,
+    val isClaimed: Boolean = false,
+    val runSeconds: Long = 0L
+)
+
 class HubApProvisioningClient(context: Context) {
 
     companion object {
@@ -198,6 +219,51 @@ class HubApProvisioningClient(context: Context) {
                 }
             }
         }
+    }
+
+    suspend fun fetchFullHubStatus(): Result<HubApFullStatus> = withContext(Dispatchers.IO) {
+        runCatching {
+            val body = executeHttpRequest("$HUB_AP_BASE_URL/api/status", "GET", 6_000)
+            val json = JSONObject(body)
+            val modeText = json.optString("mode", "AUTO")
+            HubApFullStatus(
+                serialNumber = json.optString("serial", "").trim(),
+                deviceId = json.optString("deviceId", "FloSync Hub"),
+                hardwareRevision = json.optString("hw", "REV-B"),
+                firmwareVersion = json.optString("fw", ""),
+                wifiSsid = json.optString("wifi", ""),
+                ipAddress = json.optString("ip", ""),
+                waterLevel = json.optInt("level", 0).coerceIn(0, 100),
+                distanceCm = json.optInt("dist", -1),
+                tankCapacity = json.optInt("cap", 1000).coerceAtLeast(100),
+                isAutoMode = modeText.equals("AUTO", ignoreCase = true),
+                isMotorOn = json.optBoolean("pump", false),
+                sensorStatus = json.optString("sensor", "Offline"),
+                isFault = json.optBoolean("fault", false),
+                faultReason = json.optString("faultReason", "NONE"),
+                dryRunState = json.optString("dryRunState", "IDLE"),
+                dryRunCooldownSec = json.optInt("cooldown", 0),
+                isClaimed = json.optBoolean("claimed", false),
+                runSeconds = json.optLong("runSec", 0L)
+            )
+        }
+    }
+
+    suspend fun sendPumpStart(): Result<String> = withContext(Dispatchers.IO) {
+        runCatching { executeHttpRequest("$HUB_AP_BASE_URL/api/start", "POST", 6_000) }
+    }
+
+    suspend fun sendPumpStop(): Result<String> = withContext(Dispatchers.IO) {
+        runCatching { executeHttpRequest("$HUB_AP_BASE_URL/api/stop", "POST", 6_000) }
+    }
+
+    suspend fun sendSetMode(isAuto: Boolean): Result<String> = withContext(Dispatchers.IO) {
+        val mode = if (isAuto) "auto" else "manual"
+        runCatching { executeHttpRequest("$HUB_AP_BASE_URL/api/mode?set=$mode", "POST", 6_000) }
+    }
+
+    suspend fun sendClearFault(): Result<String> = withContext(Dispatchers.IO) {
+        runCatching { executeHttpRequest("$HUB_AP_BASE_URL/api/clearfault", "POST", 6_000) }
     }
 
     private fun executeHttpRequest(urlString: String, method: String, timeoutMs: Int): String {
