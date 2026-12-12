@@ -105,6 +105,19 @@ class HubApProvisioningClient(context: Context) {
         }
     }
 
+    fun hasInternetConnection(): Boolean {
+        return try {
+            val activeNet = connectivityManager.activeNetwork ?: return false
+            val caps = connectivityManager.getNetworkCapabilities(activeNet) ?: return false
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                    caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) ||
+                    caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET))
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     /**
      * Enables Wi-Fi directly on Android 9 and below.
      * On Android 10+ (API 29+), Android requires showing the native Settings Panel (`createEnableWifiIntent()`).

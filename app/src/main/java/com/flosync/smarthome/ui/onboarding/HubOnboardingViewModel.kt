@@ -6,6 +6,8 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.flosync.smarthome.ui.auth.UserData
 import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.database.DataSnapshot
+import com.google.firebase.database.DatabaseReference
 import com.google.firebase.database.FirebaseDatabase
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -15,6 +17,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.withTimeoutOrNull
 
 class HubOnboardingViewModel(application: Application) : AndroidViewModel(application) {
 
@@ -154,6 +157,23 @@ class HubOnboardingViewModel(application: Application) : AndroidViewModel(applic
         }
     }
 
+    private sealed interface CloudOnlineProbeResult {
+        data class OnlineUnclaimed(
+            val serialNumber: String,
+            val deviceId: String,
+            val firmwareVersion: String,
+            val hardwareRevision: String,
+            val connectedWifiSsid: String
+        ) : CloudOnlineProbeResult
+
+        data class OnlineAlreadyClaimed(
+            val serialNumber: String,
+            val deviceId: String
+        ) : CloudOnlineProbeResult
+
+        object NotOnlineOrNotFound : CloudOnlineProbeResult
+    }
+
     private fun startHubApConnection() {
         val ssid = _uiState.value.hubApSsid.trim()
         val pass = _uiState.value.hubApPassword
@@ -164,7 +184,60 @@ class HubOnboardingViewModel(application: Application) : AndroidViewModel(applic
 
         apConnectJob?.cancel()
         apConnectJob = viewModelScope.launch {
-            // Ensure phone Wi-Fi is ON first (auto-enables on Android <= 9; opens native Wi-Fi panel on Android 10+)
+            _uiState.update {
+                it.copy(
+                    currentStep = OnboardingStep.CONNECTING_AP,
+                    needsManualWifiJoinOnLegacyAndroid = false,
+                    statusMessage = "Checking if \"$ssid\" is already online via cloud…",
+                    error = null
+                )
+            }
+
+            // 1. Pre-check Firebase via PING -> PONG in case the Hub already has Home Wi-Fi saved
+            //    and its SoftAP is turned off (e.g., after reset without wiping Wi-Fi credentials).
+            if (apClient.hasInternetConnection()) {
+                when (val probe = checkHubAlreadyOnlineInCloud(ssid, _uiState.value.serialNumber.trim())) {
+                    is CloudOnlineProbeResult.OnlineUnclaimed -> {
+                        apClient.disconnectFromHubAp()
+                        _uiState.update {
+                            it.copy(
+                                serialNumber = probe.serialNumber,
+                                deviceId = probe.deviceId,
+                                firmwareVersion = probe.firmwareVersion,
+                                hardwareRevision = probe.hardwareRevision,
+                                selectedHomeSsid = probe.connectedWifiSsid,
+                                serialLockedFromHub = true,
+                                currentStep = OnboardingStep.ACCOUNT_DETAILS,
+                                hubCloudStatus = HubCloudStatus.READY_TO_CLAIM,
+                                statusMessage = "",
+                                error = null
+                            )
+                        }
+                        return@launch
+                    }
+                    is CloudOnlineProbeResult.OnlineAlreadyClaimed -> {
+                        apClient.disconnectFromHubAp()
+                        _uiState.update {
+                            it.copy(
+                                serialNumber = probe.serialNumber,
+                                deviceId = probe.deviceId,
+                                serialLockedFromHub = true,
+                                currentStep = OnboardingStep.ACCOUNT_DETAILS,
+                                hubCloudStatus = HubCloudStatus.ALREADY_CLAIMED,
+                                statusMessage = "",
+                                error = "Hub ${probe.serialNumber} is already online and registered to an account. Go back and Sign In instead."
+                            )
+                        }
+                        return@launch
+                    }
+                    CloudOnlineProbeResult.NotOnlineOrNotFound -> {
+                        // Hub is not online in cloud — continue to local Hub AP setup
+                    }
+                }
+            }
+
+            // 2. Ensure phone Wi-Fi is ON before connecting to the Hub AP
+            //    (auto-enables on Android <= 9; opens native Wi-Fi panel on Android 10+)
             if (!apClient.isWifiEnabled()) {
                 _uiState.update {
                     it.copy(
@@ -236,6 +309,121 @@ class HubOnboardingViewModel(application: Application) : AndroidViewModel(applic
             delay(450)
             fetchHubIdentityAndNetworksInternal()
         }
+    }
+
+    private suspend fun checkHubAlreadyOnlineInCloud(
+        apSsid: String,
+        prefilledSerial: String
+    ): CloudOnlineProbeResult {
+        val apSuffix = apSsid.substringAfterLast('-', "").trim()
+
+        fun matchesHub(child: DataSnapshot): Boolean {
+            val key = child.key.orEmpty().trim()
+            val nodeApSsid = child.child("apSsid").getValue(String::class.java).orEmpty().trim()
+            val nodeSerial = child.child("serialNumber").getValue(String::class.java).orEmpty().trim()
+            if (nodeApSsid.isNotEmpty() && nodeApSsid.equals(apSsid, ignoreCase = true)) return true
+            if (prefilledSerial.isNotEmpty() &&
+                (key.equals(prefilledSerial, ignoreCase = true) || nodeSerial.equals(prefilledSerial, ignoreCase = true))
+            ) {
+                return true
+            }
+            if (nodeApSsid.isEmpty() && apSuffix.length >= 6 &&
+                (key.endsWith(apSuffix, ignoreCase = true) || nodeSerial.endsWith(apSuffix, ignoreCase = true))
+            ) {
+                return true
+            }
+            return false
+        }
+
+        // A. Check /unclaimed_devices first
+        val unclaimedSnap = withTimeoutOrNull(4_000L) {
+            try {
+                database.getReference("unclaimed_devices").get().await()
+            } catch (_: Exception) {
+                null
+            }
+        }
+        val unclaimedMatch = unclaimedSnap?.children?.firstOrNull { matchesHub(it) }
+        if (unclaimedMatch != null) {
+            val serial = unclaimedMatch.key.orEmpty().trim()
+                .ifEmpty { unclaimedMatch.child("serialNumber").getValue(String::class.java).orEmpty().trim() }
+            if (serial.isNotEmpty()) {
+                _uiState.update {
+                    it.copy(statusMessage = "Hub $serial found in cloud! Pinging Hub to check if it's online…")
+                }
+                val pingRef = database.getReference("unclaimed_devices").child(serial).child("connectionTest")
+                if (sendPingAndAwaitPong(pingRef)) {
+                    return CloudOnlineProbeResult.OnlineUnclaimed(
+                        serialNumber = serial,
+                        deviceId = unclaimedMatch.child("deviceId").getValue(String::class.java).orEmpty()
+                            .ifBlank { "FloSync Hub" },
+                        firmwareVersion = unclaimedMatch.child("firmwareVersion").getValue(String::class.java).orEmpty(),
+                        hardwareRevision = unclaimedMatch.child("hardwareRevision").getValue(String::class.java).orEmpty()
+                            .ifBlank { "REV-B" },
+                        connectedWifiSsid = unclaimedMatch.child("wifiSsid").getValue(String::class.java).orEmpty()
+                    )
+                }
+            }
+        }
+
+        // B. Check /devices in case this Hub is already online and claimed
+        val devicesSnap = withTimeoutOrNull(4_000L) {
+            try {
+                database.getReference("devices").get().await()
+            } catch (_: Exception) {
+                null
+            }
+        }
+        val claimedMatch = devicesSnap?.children?.firstOrNull { child ->
+            val ownerUid = child.child("ownerUid").getValue(String::class.java).orEmpty().trim()
+            ownerUid.isNotEmpty() && matchesHub(child)
+        }
+        if (claimedMatch != null) {
+            val serial = claimedMatch.key.orEmpty().trim()
+            if (serial.isNotEmpty()) {
+                _uiState.update {
+                    it.copy(statusMessage = "Checking Hub $serial online status…")
+                }
+                val pingRef = database.getReference("devices").child(serial).child("connectionTest")
+                if (sendPingAndAwaitPong(pingRef)) {
+                    return CloudOnlineProbeResult.OnlineAlreadyClaimed(
+                        serialNumber = serial,
+                        deviceId = claimedMatch.child("deviceId").getValue(String::class.java).orEmpty()
+                            .ifBlank { "FloSync Hub" }
+                    )
+                }
+            }
+        }
+
+        return CloudOnlineProbeResult.NotOnlineOrNotFound
+    }
+
+    private suspend fun sendPingAndAwaitPong(connectionTestRef: DatabaseReference): Boolean {
+        val sent = withTimeoutOrNull(2_500L) {
+            try {
+                connectionTestRef.setValue("PING").await()
+                true
+            } catch (_: Exception) {
+                false
+            }
+        } ?: false
+        if (!sent) return false
+
+        // Wait up to ~5.5 seconds for the Hub to answer PONG (unclaimed polls every 1.5s, claimed every 3s)
+        repeat(12) {
+            delay(450L)
+            val reply = withTimeoutOrNull(1_500L) {
+                try {
+                    connectionTestRef.get().await().getValue(String::class.java)
+                } catch (_: Exception) {
+                    null
+                }
+            }
+            if (reply.equals("PONG", ignoreCase = true)) {
+                return true
+            }
+        }
+        return false
     }
 
     private fun fetchHubIdentityAndNetworks() {

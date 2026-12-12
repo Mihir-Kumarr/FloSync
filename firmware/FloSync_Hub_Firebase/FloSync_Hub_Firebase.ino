@@ -39,7 +39,7 @@
 // ==========================================================
 #define FIREBASE_HOST "flosync0-default-rtdb.asia-southeast1.firebasedatabase.app"
 #define FIREBASE_AUTH "gUltr1ookseT3VZqh2oiIJkN0HdbG0SrJyHRojk9"
-#define FIRMWARE_VERSION "2.4.6-wired-fb"
+#define FIRMWARE_VERSION "2.4.7-wired-fb"
 
 #define NTP_GMT_OFFSET_SEC 19800  // UTC+5:30 IST
 #define NTP_DST_OFFSET_SEC 0
@@ -92,6 +92,7 @@ const unsigned long FB_TELEMETRY_CHECK_MS      = 1000;
 const unsigned long FB_FAST_MOTOR_POLL_MS      = 350;    // 4-byte keep-alive motor poll (~250-450ms response)
 const unsigned long FB_COMMAND_POLL_MS         = 3000;   // Full JSON poll for settings/OTA/scan/logs
 const unsigned long FB_CLAIM_CHECK_INTERVAL_MS = 15000;
+const unsigned long FB_UNCLAIMED_PING_POLL_MS  = 1500;
 const unsigned long FB_ERROR_BACKOFF_MS        = 10000;
 const unsigned long RUNTIME_SAVE_INTERVAL_MS   = 60000;
 const float WATER_LEVEL_HYSTERESIS_PCT         = 0.7f;
@@ -146,6 +147,7 @@ unsigned long lastTelemetryCheckTime = 0;
 unsigned long lastFastMotorPollTime = 0;
 unsigned long lastCommandPollTime = 0;
 unsigned long lastClaimCheckTime = 0;
+unsigned long lastUnclaimedPingPollTime = 0;
 unsigned long fbBackoffUntilMs = 0;
 bool telemetryDirty = true;
 
@@ -1322,7 +1324,9 @@ void registerUnclaimedDeviceOnce() {
   info.set("hardwareRevision", String(deviceData.factory.hardwareRevision));
   info.set("firmwareVersion", String(FIRMWARE_VERSION));
   info.set("apSsid", String(deviceData.factory.apSsid));
+  info.set("wifiSsid", String(WiFi.SSID()));
   info.set("status", "unclaimed");
+  info.set("connectionTest", "IDLE");
   info.set("registeredAt", getFormattedTimestamp());
   info.set("config/sensorToBottom", (int)deviceData.user.sensorToBottom);
   info.set("config/usableHeight", (int)deviceData.user.usableHeight);
@@ -1336,10 +1340,28 @@ void registerUnclaimedDeviceOnce() {
 
   if (Firebase.updateNode(fbData, unclaimedPath, info)) {
     unclaimedRegistered = true;
+    lastUnclaimedPingPollTime = 0;
     lastFirebaseError = "";
     Serial.println("[CLAIM] Registered once at " + unclaimedPath + " (Local-Only mode)");
   } else {
     handleFirebaseFailure("registerUnclaimed");
+  }
+}
+
+void pollUnclaimedPing() {
+  if (deviceClaimed || !unclaimedRegistered) return;
+  if (millis() - lastUnclaimedPingPollTime < FB_UNCLAIMED_PING_POLL_MS) return;
+  lastUnclaimedPingPollTime = millis();
+
+  if (Firebase.getString(fbData, unclaimedPath + "/connectionTest")) {
+    lastFirebaseError = "";
+    if (fbData.stringData() == "PING") {
+      if (Firebase.setString(fbData, unclaimedPath + "/connectionTest", "PONG")) {
+        Serial.println("[CLAIM] Unclaimed PING -> PONG (ready for direct onboarding)");
+      }
+    }
+  } else if (fbData.httpCode() != -103 && !fbData.errorReason().equalsIgnoreCase("path not exist")) {
+    handleFirebaseFailure("unclaimedPing");
   }
 }
 
@@ -2028,6 +2050,7 @@ void updateFirebase() {
 
   if (!deviceClaimed) {
     checkDeviceClaimStatus();
+    pollUnclaimedPing();
     return;
   }
 
