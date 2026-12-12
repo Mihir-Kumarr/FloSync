@@ -1,5 +1,7 @@
 package com.flosync.smarthome.ui.wifireset
 
+import com.flosync.smarthome.ui.onboarding.ScannedWifiNetwork
+
 enum class QrWifiChangeStep {
     SCAN_HUB_QR,
     VERIFY_OWNER,
@@ -9,6 +11,8 @@ enum class QrWifiChangeStep {
 
 sealed interface QrWifiChangeEvent {
     data class QrScanned(val rawValue: String) : QrWifiChangeEvent
+    data class HomeWifiQrScanned(val rawValue: String) : QrWifiChangeEvent
+    object WifiPanelResultReturned : QrWifiChangeEvent
     object UseLinkedHub : QrWifiChangeEvent
     data class OwnerEmailChanged(val value: String) : QrWifiChangeEvent
     data class OwnerPasswordChanged(val value: String) : QrWifiChangeEvent
@@ -25,6 +29,7 @@ data class QrWifiChangeUiState(
     val step: QrWifiChangeStep = QrWifiChangeStep.SCAN_HUB_QR,
     val isBusy: Boolean = false,
     val busyMessage: String = "",
+    val requestEnableWifiPanel: Boolean = false,
     val hasLinkedSignedInHub: Boolean = false,
     val linkedHubSerial: String = "",
     val hubSerial: String = "",
@@ -35,6 +40,7 @@ data class QrWifiChangeUiState(
     val ownerPasswordInput: String = "",
     val isOwnerVerified: Boolean = false,
     val availableNetworks: List<String> = emptyList(),
+    val availableNetworkDetails: List<ScannedWifiNetwork> = emptyList(),
     val targetWifiSsid: String = "",
     val targetWifiPassword: String = "",
     val usedDirectApMode: Boolean = false,

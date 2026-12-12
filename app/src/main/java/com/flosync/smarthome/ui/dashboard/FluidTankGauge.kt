@@ -61,13 +61,16 @@ fun FluidTankGaugeCard(
     tankCapacity: Int,
     isMotorOn: Boolean,
     sensorStatus: String,
+    isHubOnline: Boolean = true,
     dryRunEnabled: Boolean = true,
     dryRunState: String = "IDLE",
     estimatedMinutesToFull: Int? = null,
     modifier: Modifier = Modifier
 ) {
-    val isSensorOnline = sensorStatus.equals("online", ignoreCase = true)
-    val isSensorFault = sensorStatus.equals("fault", ignoreCase = true)
+    val isPastLevel = !isHubOnline
+    val isSensorOnline = isHubOnline && sensorStatus.equals("online", ignoreCase = true)
+    val isSensorFault = isHubOnline && sensorStatus.equals("fault", ignoreCase = true)
+    val isLivePumping = isHubOnline && isMotorOn
     val clampedPercent = progress.coerceIn(0, 100)
     val currentVolume = ((clampedPercent / 100f) * tankCapacity).toInt()
     val volumeText = "$currentVolume / $tankCapacity L"
@@ -76,9 +79,9 @@ fun FluidTankGaugeCard(
     val colorScheme = MaterialTheme.colorScheme
 
     val animatedProgress = remember { Animatable(0f) }
-    LaunchedEffect(clampedPercent, isSensorOnline) {
+    LaunchedEffect(clampedPercent, isSensorOnline, isPastLevel) {
         animatedProgress.animateTo(
-            targetValue = if (isSensorOnline) clampedPercent / 100f else 0f,
+            targetValue = if (isSensorOnline || isPastLevel) clampedPercent / 100f else 0f,
             animationSpec = spring(
                 dampingRatio = 0.72f,
                 stiffness = Spring.StiffnessLow
@@ -92,7 +95,7 @@ fun FluidTankGaugeCard(
         targetValue = (2.0 * PI).toFloat(),
         animationSpec = infiniteRepeatable(
             animation = tween(
-                durationMillis = if (isMotorOn) 1900 else 4200,
+                durationMillis = if (isLivePumping) 1900 else 4200,
                 easing = LinearEasing
             ),
             repeatMode = RepeatMode.Restart
@@ -111,9 +114,10 @@ fun FluidTankGaugeCard(
 
     val borderColor by animateColorAsState(
         targetValue = when {
+            isPastLevel -> colorScheme.outlineVariant.copy(alpha = 0.45f)
             isSensorFault || dryRunState.equals("FAULT", ignoreCase = true) ->
                 colorScheme.error.copy(alpha = 0.6f)
-            isMotorOn -> colorScheme.primary.copy(alpha = 0.55f)
+            isLivePumping -> colorScheme.primary.copy(alpha = 0.55f)
             else -> colorScheme.outlineVariant.copy(alpha = 0.45f)
         },
         animationSpec = tween(400),
@@ -121,6 +125,7 @@ fun FluidTankGaugeCard(
     )
 
     val levelTag = when {
+        isPastLevel -> "Past Level"
         isSensorFault -> "Sensor Fault"
         !isSensorOnline -> "Offline"
         clampedPercent >= 85 -> "Full"
@@ -156,24 +161,28 @@ fun FluidTankGaugeCard(
                         modifier = Modifier
                             .size(32.dp)
                             .clip(RoundedCornerShape(10.dp))
-                            .background(colorScheme.primaryContainer),
+                            .background(
+                                if (isPastLevel) colorScheme.surfaceContainerHighest
+                                else colorScheme.primaryContainer
+                            ),
                         contentAlignment = Alignment.Center
                     ) {
                         Icon(
                             imageVector = Icons.Filled.WaterDrop,
                             contentDescription = null,
-                            tint = colorScheme.onPrimaryContainer,
+                            tint = if (isPastLevel) colorScheme.onSurfaceVariant else colorScheme.onPrimaryContainer,
                             modifier = Modifier.size(18.dp)
                         )
                     }
                     Column {
                         Text(
-                            text = stringResource(R.string.dashboard_water_level),
+                            text = if (isPastLevel) "Past Water Level" else stringResource(R.string.dashboard_water_level),
                             style = MaterialTheme.typography.titleSmall,
                             color = colorScheme.onSurface
                         )
                         Text(
                             text = when {
+                                isPastLevel -> "Last recorded • $volumeText"
                                 isSensorOnline -> volumeText
                                 isSensorFault -> "Wired Sonar Fault"
                                 else -> "Sensor Offline"
@@ -187,6 +196,7 @@ fun FluidTankGaugeCard(
                 Surface(
                     shape = RoundedCornerShape(50),
                     color = when {
+                        isPastLevel -> colorScheme.surfaceContainerHighest
                         isSensorFault -> semanticColors.offlineContainer
                         !isSensorOnline -> colorScheme.surfaceContainerHighest
                         clampedPercent <= 20 -> semanticColors.offlineContainer
@@ -197,6 +207,7 @@ fun FluidTankGaugeCard(
                         text = levelTag,
                         style = MaterialTheme.typography.labelMedium,
                         color = when {
+                            isPastLevel -> colorScheme.onSurfaceVariant
                             isSensorFault -> semanticColors.onOfflineContainer
                             !isSensorOnline -> colorScheme.onSurfaceVariant
                             clampedPercent <= 20 -> semanticColors.onOfflineContainer
@@ -217,11 +228,13 @@ fun FluidTankGaugeCard(
             ) {
                 val trackColor = colorScheme.surfaceContainerHighest
                 val tankInnerBg = colorScheme.surfaceContainer
-                val ringPrimary = colorScheme.primary
-                val ringSecondary = semanticColors.waterWaveTop
+                val ringPrimary = if (isPastLevel) colorScheme.outline.copy(alpha = 0.55f) else colorScheme.primary
+                val ringSecondary = if (isPastLevel) colorScheme.outlineVariant else semanticColors.waterWaveTop
                 val waveTop = semanticColors.waterWaveTop
                 val waveBottom = semanticColors.waterWaveBottom
                 val waveBack = semanticColors.waterWaveBack
+                val mutedPastTop = colorScheme.outline.copy(alpha = 0.36f)
+                val mutedPastBottom = colorScheme.outline.copy(alpha = 0.52f)
 
                 Canvas(modifier = Modifier.fillMaxSize()) {
                     val outerRadius = size.minDimension * 0.45f
@@ -269,7 +282,12 @@ fun FluidTankGaugeCard(
                         val tankBottom = center.y + fluidRadius
                         val tankTop = center.y - fluidRadius
                         val fillY = tankBottom - (animatedProgress.value * (tankBottom - tankTop))
-                        val amplitude = if (isMotorOn) 11.dp.toPx() else 6.dp.toPx()
+                        val amplitude = when {
+                            isPastLevel -> 1.5.dp.toPx()
+                            isLivePumping -> 11.dp.toPx()
+                            else -> 6.dp.toPx()
+                        }
+                        val effectivePhase = if (isPastLevel) 0f else wavePhase
                         val wavelength = (fluidRadius * 2f).coerceAtLeast(1f)
                         val startX = center.x - fluidRadius
                         val endX = center.x + fluidRadius
@@ -281,7 +299,7 @@ fun FluidTankGaugeCard(
                             while (x <= endX) {
                                 val normalized = (x - startX) / wavelength
                                 val y = fillY - 3.dp.toPx() +
-                                    sin((normalized * 2.0 * PI * 1.15) - wavePhase + 1.2).toFloat() * (amplitude * 0.85f)
+                                    sin((normalized * 2.0 * PI * 1.15) - effectivePhase + 1.2).toFloat() * (amplitude * 0.85f)
                                 lineTo(x, y)
                                 x += stepPx
                             }
@@ -291,7 +309,11 @@ fun FluidTankGaugeCard(
 
                         drawPath(
                             path = backWavePath,
-                            color = if (isSensorOnline) waveBack.copy(alpha = 0.42f) else Color.Gray.copy(alpha = 0.18f)
+                            color = when {
+                                isSensorOnline -> waveBack.copy(alpha = 0.42f)
+                                isPastLevel -> mutedPastTop.copy(alpha = 0.25f)
+                                else -> Color.Gray.copy(alpha = 0.18f)
+                            }
                         )
 
                         val frontWavePath = Path().apply {
@@ -300,7 +322,7 @@ fun FluidTankGaugeCard(
                             while (x <= endX) {
                                 val normalized = (x - startX) / wavelength
                                 val y = fillY +
-                                    sin((normalized * 2.0 * PI * 1.35) + wavePhase).toFloat() * amplitude
+                                    sin((normalized * 2.0 * PI * 1.35) + effectivePhase).toFloat() * amplitude
                                 lineTo(x, y)
                                 x += stepPx
                             }
@@ -308,54 +330,67 @@ fun FluidTankGaugeCard(
                             close()
                         }
 
-                        if (isSensorOnline) {
-                            drawPath(
-                                path = frontWavePath,
-                                brush = Brush.verticalGradient(
-                                    colors = listOf(waveTop.copy(alpha = 0.88f), waveBottom.copy(alpha = 0.96f)),
-                                    startY = fillY - amplitude,
-                                    endY = tankBottom
+                        when {
+                            isSensorOnline -> {
+                                drawPath(
+                                    path = frontWavePath,
+                                    brush = Brush.verticalGradient(
+                                        colors = listOf(waveTop.copy(alpha = 0.88f), waveBottom.copy(alpha = 0.96f)),
+                                        startY = fillY - amplitude,
+                                        endY = tankBottom
+                                    )
                                 )
-                            )
 
-                            // Rising micro-bubbles when motor is actively pumping
-                            if (isMotorOn && animatedProgress.value > 0.12f) {
-                                val waterHeight = (tankBottom - fillY).coerceAtLeast(1f)
-                                val bubbleSeeds = listOf(
-                                    Triple(0.20f, 0.00f, 3.2f),
-                                    Triple(0.38f, 0.31f, 2.4f),
-                                    Triple(0.55f, 0.62f, 3.8f),
-                                    Triple(0.72f, 0.18f, 2.6f),
-                                    Triple(0.83f, 0.77f, 2.2f),
-                                    Triple(0.46f, 0.48f, 2.8f)
-                                )
-                                bubbleSeeds.forEach { (xFrac, offset, radiusDp) ->
-                                    val t = (bubblePhase + offset) % 1f
-                                    val bx = startX + (wavelength * xFrac) +
-                                        sin((t * 2.0 * PI) + offset * 6.0).toFloat() * 5.dp.toPx()
-                                    val by = tankBottom - (t * waterHeight * 0.92f)
-                                    val fadeAlpha = (1f - t).coerceIn(0.15f, 0.55f)
-                                    if (by > fillY + 6.dp.toPx()) {
-                                        drawCircle(
-                                            color = Color.White.copy(alpha = fadeAlpha),
-                                            radius = radiusDp.dp.toPx(),
-                                            center = Offset(bx, by)
-                                        )
+                                // Rising micro-bubbles when motor is actively pumping
+                                if (isLivePumping && animatedProgress.value > 0.12f) {
+                                    val waterHeight = (tankBottom - fillY).coerceAtLeast(1f)
+                                    val bubbleSeeds = listOf(
+                                        Triple(0.20f, 0.00f, 3.2f),
+                                        Triple(0.38f, 0.31f, 2.4f),
+                                        Triple(0.55f, 0.62f, 3.8f),
+                                        Triple(0.72f, 0.18f, 2.6f),
+                                        Triple(0.83f, 0.77f, 2.2f),
+                                        Triple(0.46f, 0.48f, 2.8f)
+                                    )
+                                    bubbleSeeds.forEach { (xFrac, offset, radiusDp) ->
+                                        val t = (bubblePhase + offset) % 1f
+                                        val bx = startX + (wavelength * xFrac) +
+                                            sin((t * 2.0 * PI) + offset * 6.0).toFloat() * 5.dp.toPx()
+                                        val by = tankBottom - (t * waterHeight * 0.92f)
+                                        val fadeAlpha = (1f - t).coerceIn(0.15f, 0.55f)
+                                        if (by > fillY + 6.dp.toPx()) {
+                                            drawCircle(
+                                                color = Color.White.copy(alpha = fadeAlpha),
+                                                radius = radiusDp.dp.toPx(),
+                                                center = Offset(bx, by)
+                                            )
+                                        }
                                     }
                                 }
                             }
-                        } else {
-                            drawPath(
-                                path = frontWavePath,
-                                color = Color.Gray.copy(alpha = 0.25f)
-                            )
+                            isPastLevel -> {
+                                drawPath(
+                                    path = frontWavePath,
+                                    brush = Brush.verticalGradient(
+                                        colors = listOf(mutedPastTop, mutedPastBottom),
+                                        startY = fillY - amplitude,
+                                        endY = tankBottom
+                                    )
+                                )
+                            }
+                            else -> {
+                                drawPath(
+                                    path = frontWavePath,
+                                    color = Color.Gray.copy(alpha = 0.25f)
+                                )
+                            }
                         }
                     }
                 }
 
                 Surface(
                     shape = RoundedCornerShape(22.dp),
-                    color = colorScheme.surfaceContainerLowest.copy(alpha = 0.86f),
+                    color = colorScheme.surfaceContainerLowest.copy(alpha = 0.88f),
                     border = BorderStroke(1.dp, colorScheme.outlineVariant.copy(alpha = 0.35f))
                 ) {
                     Column(
@@ -363,7 +398,7 @@ fun FluidTankGaugeCard(
                         horizontalAlignment = Alignment.CenterHorizontally
                     ) {
                         Text(
-                            text = if (isSensorOnline) "$clampedPercent%" else "--%",
+                            text = if (isSensorOnline || isPastLevel) "$clampedPercent%" else "--%",
                             style = MaterialTheme.typography.displayMedium.copy(
                                 fontWeight = FontWeight.Bold,
                                 letterSpacing = (-0.5).sp
@@ -371,22 +406,47 @@ fun FluidTankGaugeCard(
                             color = if (isSensorOnline) colorScheme.onSurface else colorScheme.onSurfaceVariant
                         )
 
-                        if (isSensorOnline) {
-                            Text(
-                                text = volumeText,
-                                style = MaterialTheme.typography.labelLarge,
-                                color = colorScheme.primary
-                            )
-                        } else {
-                            Text(
-                                text = if (isSensorFault) "Sensor Fault" else "Sensor Offline",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = if (isSensorFault) colorScheme.error else colorScheme.onSurfaceVariant
-                            )
+                        when {
+                            isPastLevel -> {
+                                Text(
+                                    text = volumeText,
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = colorScheme.onSurfaceVariant
+                                )
+                                Surface(
+                                    modifier = Modifier.padding(top = 6.dp),
+                                    shape = RoundedCornerShape(50),
+                                    color = colorScheme.surfaceContainerHighest
+                                ) {
+                                    Text(
+                                        text = "PAST LEVEL • HUB OFFLINE",
+                                        style = MaterialTheme.typography.labelSmall.copy(
+                                            fontWeight = FontWeight.SemiBold,
+                                            letterSpacing = 0.4.sp
+                                        ),
+                                        color = colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp)
+                                    )
+                                }
+                            }
+                            isSensorOnline -> {
+                                Text(
+                                    text = volumeText,
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = colorScheme.primary
+                                )
+                            }
+                            else -> {
+                                Text(
+                                    text = if (isSensorFault) "Sensor Fault" else "Sensor Offline",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = if (isSensorFault) colorScheme.error else colorScheme.onSurfaceVariant
+                                )
+                            }
                         }
 
                         AnimatedVisibility(
-                            visible = isMotorOn,
+                            visible = isLivePumping,
                             enter = fadeIn(tween(300)) + scaleIn(tween(300)),
                             exit = fadeOut(tween(250)) + scaleOut(tween(250))
                         ) {
@@ -445,7 +505,7 @@ fun FluidTankGaugeCard(
                     Icon(
                         imageVector = Icons.Filled.Shield,
                         contentDescription = null,
-                        tint = if (dryRunState.equals("MONITORING", ignoreCase = true)) {
+                        tint = if (!isPastLevel && dryRunState.equals("MONITORING", ignoreCase = true)) {
                             colorScheme.primary
                         } else {
                             colorScheme.onSurfaceVariant
@@ -453,14 +513,15 @@ fun FluidTankGaugeCard(
                         modifier = Modifier.size(14.dp)
                     )
                     Text(
-                        text = when (dryRunState.uppercase()) {
-                            "MONITORING" -> "Dry-run protection actively monitoring flow"
-                            "COOLDOWN" -> "Dry-run cooldown active — auto-retry scheduled"
-                            "FAULT" -> "Dry-run protection tripped — pump locked"
+                        text = when {
+                            isPastLevel -> "Hub offline — displaying last recorded level"
+                            dryRunState.equals("MONITORING", ignoreCase = true) -> "Dry-run protection actively monitoring flow"
+                            dryRunState.equals("COOLDOWN", ignoreCase = true) -> "Dry-run cooldown active — auto-retry scheduled"
+                            dryRunState.equals("FAULT", ignoreCase = true) -> "Dry-run protection tripped — pump locked"
                             else -> "Dry-run protection armed"
                         },
                         style = MaterialTheme.typography.labelSmall,
-                        color = if (dryRunState.equals("FAULT", ignoreCase = true)) {
+                        color = if (!isPastLevel && dryRunState.equals("FAULT", ignoreCase = true)) {
                             colorScheme.error
                         } else {
                             colorScheme.onSurfaceVariant

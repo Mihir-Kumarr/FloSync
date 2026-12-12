@@ -67,6 +67,19 @@ fun HubOnboardingScreen(
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val context = LocalContext.current
     var showQrScanner by remember { mutableStateOf(false) }
+    var scanningHomeWifiQr by remember { mutableStateOf(false) }
+
+    val wifiPanelLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) {
+        viewModel.onEvent(HubOnboardingEvent.WifiPanelResultReturned)
+    }
+
+    LaunchedEffect(uiState.requestEnableWifiPanel) {
+        if (uiState.requestEnableWifiPanel) {
+            wifiPanelLauncher.launch(viewModel.createEnableWifiIntent())
+        }
+    }
 
     LaunchedEffect(uiState.isOnboardingComplete) {
         if (uiState.isOnboardingComplete) {
@@ -94,14 +107,19 @@ fun HubOnboardingScreen(
         } else {
             viewModel.onEvent(
                 HubOnboardingEvent.QrScanFailed(
-                    "Camera permission is required to scan the Hub QR code. Allow Camera access or enter Hub Wi-Fi details manually below."
+                    "Camera permission is required to scan the QR code. Allow Camera access or enter Wi-Fi details manually."
                 )
             )
         }
     }
 
-    val launchQrScanner: () -> Unit = {
+    val launchQrScanner: (Boolean) -> Unit = { isHomeWifi ->
+        scanningHomeWifiQr = isHomeWifi
         viewModel.onEvent(HubOnboardingEvent.ClearError)
+        // Warm up Wi-Fi early on legacy Android if turned off
+        if (!isHomeWifi && !viewModel.isPhoneWifiEnabled()) {
+            viewModel.tryEnablePhoneWifiDirectly()
+        }
         val hasCameraPermission = ContextCompat.checkSelfPermission(
             context,
             Manifest.permission.CAMERA
@@ -207,7 +225,7 @@ fun HubOnboardingScreen(
                         when (step) {
                             OnboardingStep.SCAN_QR -> ScanQrStep(
                                 uiState = uiState,
-                                onScanQrClick = launchQrScanner,
+                                onScanQrClick = { launchQrScanner(false) },
                                 onEvent = viewModel::onEvent
                             )
                             OnboardingStep.CONNECTING_AP -> ConnectingApStep(
@@ -219,6 +237,7 @@ fun HubOnboardingScreen(
                             )
                             OnboardingStep.SELECT_WIFI -> SelectWifiStep(
                                 uiState = uiState,
+                                onScanHomeWifiQr = { launchQrScanner(true) },
                                 onEvent = viewModel::onEvent
                             )
                             OnboardingStep.ACCOUNT_DETAILS -> AccountDetailsStep(
@@ -238,7 +257,11 @@ fun HubOnboardingScreen(
             QrScannerOverlay(
                 onQrCodeScanned = { raw ->
                     showQrScanner = false
-                    viewModel.onEvent(HubOnboardingEvent.QrScanned(raw))
+                    if (scanningHomeWifiQr) {
+                        viewModel.onEvent(HubOnboardingEvent.HomeWifiQrScanned(raw))
+                    } else {
+                        viewModel.onEvent(HubOnboardingEvent.QrScanned(raw))
+                    }
                 },
                 onCameraError = { errMsg ->
                     showQrScanner = false
@@ -566,8 +589,15 @@ private fun ConnectingApStep(
 @Composable
 private fun SelectWifiStep(
     uiState: HubOnboardingUiState,
+    onScanHomeWifiQr: () -> Unit,
     onEvent: (HubOnboardingEvent) -> Unit
 ) {
+    val selectedDetails = remember(uiState.selectedHomeSsid, uiState.availableNetworkDetails, uiState.useCustomWifiSsid) {
+        if (uiState.useCustomWifiSsid) null
+        else uiState.availableNetworkDetails.firstOrNull { it.ssid == uiState.selectedHomeSsid }
+    }
+    val isSelectedOpen = selectedDetails?.isOpen == true
+
     Column(
         modifier = Modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(16.dp)
@@ -659,6 +689,8 @@ private fun SelectWifiStep(
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         uiState.availableNetworks.forEach { ssid ->
                             val selected = ssid == uiState.selectedHomeSsid
+                            val netDetail = uiState.availableNetworkDetails.firstOrNull { it.ssid == ssid }
+                            val isOpen = netDetail?.isOpen == true
                             Surface(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -696,12 +728,28 @@ private fun SelectWifiStep(
                                             MaterialTheme.colorScheme.onSurfaceVariant
                                         }
                                     )
-                                    Text(
-                                        text = ssid,
-                                        style = MaterialTheme.typography.bodyLarge,
-                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                                        modifier = Modifier.weight(1f)
-                                    )
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = ssid,
+                                            style = MaterialTheme.typography.bodyLarge,
+                                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal
+                                        )
+                                        if (isOpen) {
+                                            Text(
+                                                text = "Open network (no password)",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.primary
+                                            )
+                                        }
+                                    }
+                                    if (!isOpen) {
+                                        Icon(
+                                            imageVector = Icons.Filled.Lock,
+                                            contentDescription = "Password protected",
+                                            modifier = Modifier.size(16.dp),
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f)
+                                        )
+                                    }
                                     RadioButton(
                                         selected = selected,
                                         onClick = { onEvent(HubOnboardingEvent.SelectWifiSsid(ssid)) }
@@ -737,14 +785,46 @@ private fun SelectWifiStep(
                     }
                 }
 
-                OnboardingTextField(
-                    value = uiState.homeWifiPassword,
-                    onValueChange = { onEvent(HubOnboardingEvent.HomeWifiPasswordChanged(it)) },
-                    label = "Home Wi-Fi Password",
-                    leadingIcon = Icons.Filled.Lock,
-                    isPassword = true,
-                    testTag = "onboarding_home_wifi_password"
-                )
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    OnboardingTextField(
+                        value = uiState.homeWifiPassword,
+                        onValueChange = { onEvent(HubOnboardingEvent.HomeWifiPasswordChanged(it)) },
+                        label = if (isSelectedOpen) "Wi-Fi Password (Optional — Open Network)" else "Home Wi-Fi Password",
+                        leadingIcon = Icons.Filled.Lock,
+                        isPassword = true,
+                        testTag = "onboarding_home_wifi_password"
+                    )
+
+                    uiState.passwordAutoFetchedHint?.let { hint ->
+                        Text(
+                            text = hint,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.padding(start = 6.dp)
+                        )
+                    }
+
+                    OutlinedButton(
+                        onClick = onScanHomeWifiQr,
+                        enabled = !uiState.isSavingWifi,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(44.dp)
+                            .testTag("onboarding_scan_home_wifi_qr_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.QrCodeScanner,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "Scan Router / Share Wi-Fi QR to Auto-Fill Password",
+                            style = MaterialTheme.typography.labelMedium
+                        )
+                    }
+                }
 
                 Button(
                     onClick = { onEvent(HubOnboardingEvent.SaveWifiAndContinue) },

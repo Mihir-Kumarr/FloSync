@@ -1,6 +1,7 @@
 package com.flosync.smarthome.ui.onboarding
 
 import android.app.Application
+import android.content.Intent
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.flosync.smarthome.ui.auth.UserData
@@ -29,31 +30,38 @@ class HubOnboardingViewModel(application: Application) : AndroidViewModel(applic
     private var apConnectJob: Job? = null
     private var cloudWatcherJob: Job? = null
 
+    fun createEnableWifiIntent(): Intent = apClient.createEnableWifiIntent()
+
+    fun isPhoneWifiEnabled(): Boolean = apClient.isWifiEnabled()
+
+    fun tryEnablePhoneWifiDirectly(): Boolean = apClient.tryEnableWifiDirectly()
+
     fun onEvent(event: HubOnboardingEvent) {
         when (event) {
             is HubOnboardingEvent.QrScanned -> handleQrScanned(event.rawValue)
             is HubOnboardingEvent.QrScanFailed -> _uiState.update { it.copy(error = event.message) }
+            is HubOnboardingEvent.HomeWifiQrScanned -> handleHomeWifiQrScanned(event.rawValue)
             is HubOnboardingEvent.ManualApSsidChanged -> _uiState.update { it.copy(hubApSsid = event.value, error = null) }
             is HubOnboardingEvent.ManualApPasswordChanged -> _uiState.update { it.copy(hubApPassword = event.value, error = null) }
             HubOnboardingEvent.ConnectWithManualAp -> startHubApConnection()
             HubOnboardingEvent.RetryApConnection -> startHubApConnection()
+            HubOnboardingEvent.WifiPanelResultReturned -> handleWifiPanelReturned()
             HubOnboardingEvent.ContinueAfterManualWifiJoin -> fetchHubIdentityAndNetworks()
             HubOnboardingEvent.RefreshWifiScan -> refreshNearbyNetworks()
-            is HubOnboardingEvent.SelectWifiSsid -> _uiState.update {
-                it.copy(selectedHomeSsid = event.ssid, useCustomWifiSsid = false, error = null)
-            }
+            is HubOnboardingEvent.SelectWifiSsid -> handleSelectWifiSsid(event.ssid)
             is HubOnboardingEvent.CustomWifiSsidChanged -> _uiState.update {
-                it.copy(customHomeSsid = event.value, error = null)
+                it.copy(customHomeSsid = event.value, passwordAutoFetchedHint = null, error = null)
             }
             is HubOnboardingEvent.ToggleCustomWifiInput -> _uiState.update {
                 it.copy(useCustomWifiSsid = event.enabled, error = null)
             }
             is HubOnboardingEvent.HomeWifiPasswordChanged -> _uiState.update {
-                it.copy(homeWifiPassword = event.value, error = null)
+                it.copy(homeWifiPassword = event.value, passwordAutoFetchedHint = null, error = null)
             }
             HubOnboardingEvent.SaveWifiAndContinue -> saveWifiToHub()
             HubOnboardingEvent.SkipQrToManualAccount -> {
                 apClient.disconnectFromHubAp()
+                refreshFirebaseConnection()
                 cloudWatcherJob?.cancel()
                 _uiState.update {
                     it.copy(
@@ -97,6 +105,55 @@ class HubOnboardingViewModel(application: Application) : AndroidViewModel(applic
         startHubApConnection()
     }
 
+    private fun handleHomeWifiQrScanned(rawValue: String) {
+        val parsed = HubQrParser.parse(rawValue)
+        if (parsed == null) {
+            _uiState.update {
+                it.copy(error = "Unrecognized Wi-Fi QR code. Open Phone Wi-Fi Settings -> tap your Wi-Fi -> Share to show its QR code.")
+            }
+            return
+        }
+        val ssid = parsed.apSsid.trim()
+        val pass = parsed.apPassword
+        if (pass.isNotEmpty()) {
+            apClient.rememberHomeWifiCredentials(ssid, pass)
+        }
+        _uiState.update { state ->
+            val inScannedList = state.availableNetworks.any { it == ssid }
+            state.copy(
+                selectedHomeSsid = if (inScannedList) ssid else state.selectedHomeSsid,
+                useCustomWifiSsid = !inScannedList,
+                customHomeSsid = if (!inScannedList) ssid else state.customHomeSsid,
+                homeWifiPassword = pass,
+                passwordAutoFetchedHint = if (pass.isNotEmpty()) {
+                    "Wi-Fi name & password fetched from QR code"
+                } else {
+                    "Open Wi-Fi network fetched from QR code (no password)"
+                },
+                error = null
+            )
+        }
+    }
+
+    private fun handleWifiPanelReturned() {
+        _uiState.update { it.copy(requestEnableWifiPanel = false) }
+        viewModelScope.launch {
+            val enabled = apClient.waitForWifiEnabled(4_000L)
+            if (enabled) {
+                if (_uiState.value.hubApSsid.isNotBlank()) {
+                    startHubApConnection()
+                }
+            } else {
+                _uiState.update {
+                    it.copy(
+                        statusMessage = "",
+                        error = "Phone Wi-Fi is still off. Turn on Wi-Fi and tap Retry Connection."
+                    )
+                }
+            }
+        }
+    }
+
     private fun startHubApConnection() {
         val ssid = _uiState.value.hubApSsid.trim()
         val pass = _uiState.value.hubApPassword
@@ -107,6 +164,31 @@ class HubOnboardingViewModel(application: Application) : AndroidViewModel(applic
 
         apConnectJob?.cancel()
         apConnectJob = viewModelScope.launch {
+            // Ensure phone Wi-Fi is ON first (auto-enables on Android <= 9; opens native Wi-Fi panel on Android 10+)
+            if (!apClient.isWifiEnabled()) {
+                _uiState.update {
+                    it.copy(
+                        currentStep = OnboardingStep.CONNECTING_AP,
+                        statusMessage = "Turning on phone Wi-Fi…",
+                        error = null
+                    )
+                }
+                if (apClient.tryEnableWifiDirectly()) {
+                    apClient.waitForWifiEnabled(5_000L)
+                }
+                if (!apClient.isWifiEnabled()) {
+                    _uiState.update {
+                        it.copy(
+                            currentStep = OnboardingStep.CONNECTING_AP,
+                            requestEnableWifiPanel = true,
+                            statusMessage = "Turn on Wi-Fi in the panel to connect to \"$ssid\"…",
+                            error = null
+                        )
+                    }
+                    return@launch
+                }
+            }
+
             if (!apClient.supportsAutomaticApConnection()) {
                 _uiState.update {
                     it.copy(
@@ -130,18 +212,28 @@ class HubOnboardingViewModel(application: Application) : AndroidViewModel(applic
 
             val connectResult = apClient.connectToHubAp(ssid, pass)
             if (connectResult.isFailure) {
+                val err = connectResult.exceptionOrNull()
+                if (err is WifiDisabledException) {
+                    _uiState.update {
+                        it.copy(
+                            requestEnableWifiPanel = true,
+                            statusMessage = "Turn on Wi-Fi to continue connecting to \"$ssid\"…",
+                            error = null
+                        )
+                    }
+                    return@launch
+                }
                 _uiState.update {
                     it.copy(
                         statusMessage = "",
-                        error = connectResult.exceptionOrNull()?.message
-                            ?: "Unable to connect to Hub Wi-Fi \"$ssid\"."
+                        error = err?.message ?: "Unable to connect to Hub Wi-Fi \"$ssid\"."
                     )
                 }
                 return@launch
             }
 
             // Brief settle pause after Wi-Fi association before first HTTP call to 192.168.4.1
-            delay(500)
+            delay(450)
             fetchHubIdentityAndNetworksInternal()
         }
     }
@@ -156,7 +248,7 @@ class HubOnboardingViewModel(application: Application) : AndroidViewModel(applic
     private suspend fun fetchHubIdentityAndNetworksInternal() {
         _uiState.update {
             it.copy(
-                statusMessage = "Connected to Hub! Reading serial number…",
+                statusMessage = "Connected to Hub! Reading serial number & saved Wi-Fi…",
                 error = null
             )
         }
@@ -166,7 +258,7 @@ class HubOnboardingViewModel(application: Application) : AndroidViewModel(applic
         for (attempt in 1..3) {
             statusResult = apClient.fetchHubStatus()
             if (statusResult.isSuccess) break
-            delay(700)
+            delay(600)
         }
 
         val hubStatus = statusResult?.getOrNull()
@@ -188,20 +280,44 @@ class HubOnboardingViewModel(application: Application) : AndroidViewModel(applic
                 firmwareVersion = hubStatus.firmwareVersion,
                 hardwareRevision = hubStatus.hardwareRevision,
                 serialLockedFromHub = true,
+                hubSavedWifiSsid = hubStatus.savedWifiSsid,
+                hubSavedWifiPassword = hubStatus.savedWifiPassword,
                 statusMessage = "Hub ${hubStatus.serialNumber} found! Scanning nearby 2.4 GHz Wi-Fi networks…",
                 isScanningNetworks = true
             )
         }
 
-        val scanResult = apClient.scanAvailableNetworks()
-        val networks = scanResult.getOrDefault(emptyList())
+        val scanResult = apClient.scanDetailedNetworks()
+        val detailed = scanResult.getOrDefault(emptyList())
+        val networks = detailed.map { it.ssid }
+
+        // Prefer Hub's previously saved SSID, then app's last remembered SSID, then strongest scanned network
+        val lastRememberedSsid = apClient.getLastRememberedHomeSsid()
+        val preferredSsid = when {
+            hubStatus.savedWifiSsid.isNotBlank() && hubStatus.savedWifiSsid in networks -> hubStatus.savedWifiSsid
+            lastRememberedSsid.isNotBlank() && lastRememberedSsid in networks -> lastRememberedSsid
+            networks.isNotEmpty() -> networks.first()
+            hubStatus.savedWifiSsid.isNotBlank() -> hubStatus.savedWifiSsid
+            else -> ""
+        }
+
+        val (prefilledPass, hint) = resolveAutoFetchedPassword(
+            ssid = preferredSsid,
+            hubSavedSsid = hubStatus.savedWifiSsid,
+            hubSavedPass = hubStatus.savedWifiPassword,
+            details = detailed
+        )
 
         _uiState.update {
             it.copy(
                 currentStep = OnboardingStep.SELECT_WIFI,
                 availableNetworks = networks,
-                selectedHomeSsid = networks.firstOrNull().orEmpty(),
+                availableNetworkDetails = detailed,
+                selectedHomeSsid = if (preferredSsid in networks) preferredSsid else networks.firstOrNull().orEmpty(),
                 useCustomWifiSsid = networks.isEmpty(),
+                customHomeSsid = if (networks.isEmpty()) preferredSsid else "",
+                homeWifiPassword = prefilledPass,
+                passwordAutoFetchedHint = hint,
                 isScanningNetworks = false,
                 statusMessage = "",
                 error = if (scanResult.isFailure) {
@@ -211,22 +327,76 @@ class HubOnboardingViewModel(application: Application) : AndroidViewModel(applic
         }
     }
 
+    private fun handleSelectWifiSsid(ssid: String) {
+        val state = _uiState.value
+        val (autoPass, hint) = resolveAutoFetchedPassword(
+            ssid = ssid,
+            hubSavedSsid = state.hubSavedWifiSsid,
+            hubSavedPass = state.hubSavedWifiPassword,
+            details = state.availableNetworkDetails
+        )
+        _uiState.update {
+            it.copy(
+                selectedHomeSsid = ssid,
+                useCustomWifiSsid = false,
+                homeWifiPassword = autoPass,
+                passwordAutoFetchedHint = hint,
+                error = null
+            )
+        }
+    }
+
+    private fun resolveAutoFetchedPassword(
+        ssid: String,
+        hubSavedSsid: String,
+        hubSavedPass: String,
+        details: List<ScannedWifiNetwork>
+    ): Pair<String, String?> {
+        if (ssid.isBlank()) return "" to null
+        val isOpenNetwork = details.firstOrNull { it.ssid == ssid }?.isOpen == true
+        if (isOpenNetwork) {
+            return "" to "Open network — no password required"
+        }
+        if (ssid == hubSavedSsid && hubSavedPass.isNotEmpty()) {
+            return hubSavedPass to "Saved password auto-fetched from Hub"
+        }
+        val cached = apClient.getRememberedHomeWifiPassword(ssid)
+        if (!cached.isNullOrEmpty()) {
+            return cached to "Saved password auto-filled"
+        }
+        return "" to null
+    }
+
     private fun refreshNearbyNetworks() {
         if (_uiState.value.isScanningNetworks) return
         viewModelScope.launch {
             _uiState.update { it.copy(isScanningNetworks = true, error = null) }
-            val result = apClient.scanAvailableNetworks()
-            result.onSuccess { list ->
+            val result = apClient.scanDetailedNetworks()
+            result.onSuccess { detailed ->
+                val list = detailed.map { it.ssid }
                 _uiState.update { state ->
                     val nextSelected = if (state.selectedHomeSsid in list) {
                         state.selectedHomeSsid
                     } else {
                         list.firstOrNull().orEmpty()
                     }
+                    val (autoPass, hint) = if (nextSelected != state.selectedHomeSsid || state.homeWifiPassword.isEmpty()) {
+                        resolveAutoFetchedPassword(
+                            ssid = nextSelected,
+                            hubSavedSsid = state.hubSavedWifiSsid,
+                            hubSavedPass = state.hubSavedWifiPassword,
+                            details = detailed
+                        )
+                    } else {
+                        state.homeWifiPassword to state.passwordAutoFetchedHint
+                    }
                     state.copy(
                         availableNetworks = list,
+                        availableNetworkDetails = detailed,
                         selectedHomeSsid = nextSelected,
                         useCustomWifiSsid = if (list.isNotEmpty()) false else state.useCustomWifiSsid,
+                        homeWifiPassword = autoPass,
+                        passwordAutoFetchedHint = hint,
                         isScanningNetworks = false
                     )
                 }
@@ -254,6 +424,16 @@ class HubOnboardingViewModel(application: Application) : AndroidViewModel(applic
             return
         }
 
+        val matchedNetwork = state.availableNetworkDetails.firstOrNull { it.ssid == targetSsid }
+        if (matchedNetwork != null && !matchedNetwork.isOpen && state.homeWifiPassword.isEmpty()) {
+            _uiState.update {
+                it.copy(
+                    error = "\"$targetSsid\" is password-protected. Please enter its Wi-Fi password or tap Scan Wi-Fi QR to fetch it."
+                )
+            }
+            return
+        }
+
         viewModelScope.launch {
             _uiState.update { it.copy(isSavingWifi = true, error = null) }
             val saveResult = apClient.saveHomeWifi(targetSsid, state.homeWifiPassword)
@@ -268,8 +448,9 @@ class HubOnboardingViewModel(application: Application) : AndroidViewModel(applic
                 return@launch
             }
 
-            // Release the Hub AP immediately so the phone returns to Internet for account creation!
+            // Release the Hub AP immediately and reset Firebase RTDB socket so phone returns to internet fast!
             apClient.disconnectFromHubAp()
+            refreshFirebaseConnection()
             _uiState.update {
                 it.copy(
                     isSavingWifi = false,
@@ -285,6 +466,14 @@ class HubOnboardingViewModel(application: Application) : AndroidViewModel(applic
         }
     }
 
+    private fun refreshFirebaseConnection() {
+        try {
+            database.goOffline()
+            database.goOnline()
+        } catch (_: Exception) {
+        }
+    }
+
     private fun startWatchingHubInCloud() {
         val serial = _uiState.value.serialNumber.trim()
         if (serial.isEmpty()) return
@@ -292,10 +481,11 @@ class HubOnboardingViewModel(application: Application) : AndroidViewModel(applic
         cloudWatcherJob?.cancel()
         cloudWatcherJob = viewModelScope.launch {
             _uiState.update { it.copy(hubCloudStatus = HubCloudStatus.WAITING_FOR_HUB) }
-            // Give the phone ~2s to switch back from Hub AP to home Wi-Fi / mobile data
-            delay(2_000)
+            // Give the phone ~1.5s to switch back from Hub AP to home Wi-Fi / mobile data
+            delay(1_500)
+            refreshFirebaseConnection()
 
-            repeat(30) {
+            repeat(40) { attempt ->
                 if (!isActive) return@launch
                 try {
                     val claimedSnap = database.getReference("devices").child(serial).get().await()
@@ -309,9 +499,10 @@ class HubOnboardingViewModel(application: Application) : AndroidViewModel(applic
                         return@launch
                     }
                 } catch (_: Exception) {
-                    // Phone internet may still be reconnecting after releasing AP — keep polling
+                    // Phone internet may still be reconnecting after releasing AP — kick RTDB online and keep polling
+                    if (attempt % 3 == 2) refreshFirebaseConnection()
                 }
-                delay(2_000)
+                delay(1_500)
             }
         }
     }
@@ -341,6 +532,7 @@ class HubOnboardingViewModel(application: Application) : AndroidViewModel(applic
             try {
                 // Ensure phone is completely disconnected from Hub AP before calling Firebase
                 apClient.disconnectFromHubAp()
+                refreshFirebaseConnection()
 
                 val deviceRef = database.getReference("devices").child(trimmedSerial)
                 if (deviceRef.get().await().exists()) {
@@ -449,7 +641,12 @@ class HubOnboardingViewModel(application: Application) : AndroidViewModel(applic
                 apConnectJob?.cancel()
                 apClient.disconnectFromHubAp()
                 _uiState.update {
-                    it.copy(currentStep = OnboardingStep.SCAN_QR, statusMessage = "", error = null)
+                    it.copy(
+                        currentStep = OnboardingStep.SCAN_QR,
+                        requestEnableWifiPanel = false,
+                        statusMessage = "",
+                        error = null
+                    )
                 }
             }
             OnboardingStep.SELECT_WIFI -> {

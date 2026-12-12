@@ -17,10 +17,12 @@ enum class HubCloudStatus {
 sealed interface HubOnboardingEvent {
     data class QrScanned(val rawValue: String) : HubOnboardingEvent
     data class QrScanFailed(val message: String) : HubOnboardingEvent
+    data class HomeWifiQrScanned(val rawValue: String) : HubOnboardingEvent
     data class ManualApSsidChanged(val value: String) : HubOnboardingEvent
     data class ManualApPasswordChanged(val value: String) : HubOnboardingEvent
     object ConnectWithManualAp : HubOnboardingEvent
     object RetryApConnection : HubOnboardingEvent
+    object WifiPanelResultReturned : HubOnboardingEvent
     object ContinueAfterManualWifiJoin : HubOnboardingEvent
     object RefreshWifiScan : HubOnboardingEvent
     data class SelectWifiSsid(val ssid: String) : HubOnboardingEvent
@@ -44,6 +46,7 @@ data class HubOnboardingUiState(
     val currentStep: OnboardingStep = OnboardingStep.SCAN_QR,
     val supportsAutoApSwitch: Boolean = true,
     val needsManualWifiJoinOnLegacyAndroid: Boolean = false,
+    val requestEnableWifiPanel: Boolean = false,
     // AP details (from QR or manual fallback)
     val hubApSsid: String = "",
     val hubApPassword: String = "",
@@ -54,13 +57,17 @@ data class HubOnboardingUiState(
     val firmwareVersion: String = "",
     val hardwareRevision: String = "",
     val serialLockedFromHub: Boolean = false,
+    val hubSavedWifiSsid: String = "",
+    val hubSavedWifiPassword: String = "",
     // Home Wi-Fi selection
     val availableNetworks: List<String> = emptyList(),
+    val availableNetworkDetails: List<ScannedWifiNetwork> = emptyList(),
     val isScanningNetworks: Boolean = false,
     val selectedHomeSsid: String = "",
     val useCustomWifiSsid: Boolean = false,
     val customHomeSsid: String = "",
     val homeWifiPassword: String = "",
+    val passwordAutoFetchedHint: String? = null,
     val isSavingWifi: Boolean = false,
     // Account details
     val hubCloudStatus: HubCloudStatus = HubCloudStatus.IDLE,

@@ -57,6 +57,18 @@ fun LocalControlScreen(
     var showScanner by remember { mutableStateOf(false) }
     var showApPassword by remember { mutableStateOf(false) }
 
+    val wifiPanelLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) {
+        localControlViewModel.onEvent(LocalControlEvent.WifiPanelResultReturned)
+    }
+
+    LaunchedEffect(uiState.requestEnableWifiPanel) {
+        if (uiState.requestEnableWifiPanel) {
+            wifiPanelLauncher.launch(localControlViewModel.createEnableWifiIntent())
+        }
+    }
+
     val cameraPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->

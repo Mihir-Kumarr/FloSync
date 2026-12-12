@@ -38,8 +38,8 @@
 // FIREBASE & TIME CONFIGURATION
 // ==========================================================
 #define FIREBASE_HOST "flosync0-default-rtdb.asia-southeast1.firebasedatabase.app"
-#define FIREBASE_AUTH "YOUR_FIREBASE_DATABASE_SECRET"
-#define FIRMWARE_VERSION "2.4.3-wired-fb"
+#define FIREBASE_AUTH "gUltr1ookseT3VZqh2oiIJkN0HdbG0SrJyHRojk9"
+#define FIRMWARE_VERSION "2.4.6-wired-fb"
 
 #define NTP_GMT_OFFSET_SEC 19800  // UTC+5:30 IST
 #define NTP_DST_OFFSET_SEC 0
@@ -49,12 +49,26 @@
 // ==========================================================
 #define PIN_TRIG        D5
 #define PIN_ECHO        D6
-#define PIN_START_RELAY D1
-#define PIN_STOP_RELAY  D2
+#define PIN_START_RELAY D1 // IN1: Submersible START pulse / Normal Motor ON-OFF latch
+#define PIN_STOP_RELAY  D2 // IN2: Submersible STOP pulse (unused in Normal Motor mode)
 #define PIN_BUTTON      D7
 #define PIN_LED_RED     D0
 #define PIN_LED_GREEN   D3
 #define PIN_LED_BLUE    D8
+
+// ==========================================================
+// MOTOR UNIT TYPE & RELAY POLARITY FLAGS
+// ==========================================================
+// Set MOTOR_TYPE_SUBMERSIBLE to:
+//   true  -> Submersible Starter (push-button: 500ms pulse on IN1 to START, 500ms pulse on IN2 to STOP)
+//   false -> Normal Motor (direct latch: IN1 closes circuit while ON, opens circuit when OFF; IN2 unused)
+#define MOTOR_TYPE_SUBMERSIBLE true
+
+// Most 2-channel relay modules are Active-LOW (LOW = Relay ON/Closed, HIGH = Relay OFF/Open).
+// Set to true for Active-LOW relays (fixes default-ON / inverted behavior), or false for Active-HIGH relays.
+#define RELAY_ACTIVE_LOW true
+#define RELAY_ON  (RELAY_ACTIVE_LOW ? LOW  : HIGH)
+#define RELAY_OFF (RELAY_ACTIVE_LOW ? HIGH : LOW)
 
 // Set to true if your RGB LED common pin connects to 3.3V/5V (Common Anode)
 // Set to false if your RGB LED common pin connects to GND (Common Cathode)
@@ -72,8 +86,8 @@ const unsigned long BUTTON_WIFI_RESET_MS       = 10000;  // Hold >=10s: Clear Wi
 const unsigned long SMARTCONFIG_TIMEOUT_MS     = 120000; // Auto-exit SmartConfig after 2 min
 const unsigned long STA_BOOT_TIMEOUT_MS        = 12000;
 const unsigned long STA_OFFLINE_AP_DELAY_MS    = 20000;  // Start fallback AP after 20s offline
-const unsigned long STA_SCAN_INTERVAL_MS       = 10000;  // Background scan every 10s when offline
-const unsigned long STA_CONNECT_WINDOW_MS      = 12000;  // Wait 12s for DHCP when SSID found
+const unsigned long STA_SCAN_INTERVAL_MS       = 6000;   // Background scan every 6s when offline
+const unsigned long STA_CONNECT_WINDOW_MS      = 8000;   // Wait 8s for DHCP when SSID found
 const unsigned long FB_TELEMETRY_CHECK_MS      = 1000;
 const unsigned long FB_FAST_MOTOR_POLL_MS      = 350;    // 4-byte keep-alive motor poll (~250-450ms response)
 const unsigned long FB_COMMAND_POLL_MS         = 3000;   // Full JSON poll for settings/OTA/scan/logs
@@ -122,6 +136,8 @@ String lastFirebaseError = "";
 
 bool wasWiFiConnected = false;
 bool staScanInProgress = false;
+bool pendingWifiConnect = false;
+unsigned long pendingWifiConnectAtMs = 0;
 uint8_t staScanMissCount = 0;
 unsigned long staDisconnectedSince = 0;
 unsigned long lastStaScanTime = 0;
@@ -212,7 +228,7 @@ unsigned long lastRuntimeSave = 0;
 // Pending cloud log queue (prevents blocking relay clicks with extra HTTPS calls)
 String pendingLogMessage = "";
 
-void startPump(const char* sourceLog);
+void startPump(const char* sourceLog, bool allowDuringSensorFault = false);
 void stopPump(const char* sourceLog);
 void queueCloudLog(const String& message);
 void saveEEPROM();
@@ -224,6 +240,21 @@ void setupWebServer();
 // ==========================================================
 // HELPERS & EEPROM
 // ==========================================================
+
+String escapeJsonString(const String& input) {
+  String out;
+  out.reserve(input.length() + 4);
+  for (size_t i = 0; i < input.length(); i++) {
+    char c = input[i];
+    if (c == '\\') out += "\\\\";
+    else if (c == '"') out += "\\\"";
+    else if (c == '\n') out += "\\n";
+    else if (c == '\r') out += "\\r";
+    else if (c == '\t') out += "\\t";
+    else out += c;
+  }
+  return out;
+}
 
 String getDryRunStateString() {
   switch (dryRunState) {
@@ -431,10 +462,16 @@ void updateStatusLED() {
     return;
   }
 
-  // 4. Fault locks -> Distinct urgent patterns
+  // 4. Fault locks -> Distinct urgent warning patterns (100% non-blocking)
   if (faultActive) {
     if (faultReason == "SENSOR") {
-      setLED(blinkAlt, false, !blinkAlt);   // Sensor fault -> Alternating Red / Blue
+      if (pumpRunning) {
+        // Motor manually running during Sensor Fault -> Fast Red / Yellow warning blink
+        setLED(true, blinkFast, false);
+      } else {
+        // Sensor fault (pump off) -> Alternating Red / Blue warning blink
+        setLED(blinkAlt, false, !blinkAlt);
+      }
     } else {
       setLED(blinkFast, false, false);      // Dry-run fault -> Fast Blinking Red
     }
@@ -470,30 +507,41 @@ void queueCloudLog(const String& message) {
 }
 
 void updateRelayPulses() {
+#if MOTOR_TYPE_SUBMERSIBLE
   if (startPulseActive && (millis() - pulseStartTime >= RELAY_PULSE_MS)) {
-    digitalWrite(PIN_START_RELAY, LOW);
+    digitalWrite(PIN_START_RELAY, RELAY_OFF);
     startPulseActive = false;
   }
   if (stopPulseActive && (millis() - pulseStartTime >= RELAY_PULSE_MS)) {
-    digitalWrite(PIN_STOP_RELAY, LOW);
+    digitalWrite(PIN_STOP_RELAY, RELAY_OFF);
     stopPulseActive = false;
   }
+#endif
 }
 
-void startPump(const char* sourceLog) {
-  if (faultActive || pumpRunning) return;
-  digitalWrite(PIN_STOP_RELAY, LOW);
-  digitalWrite(PIN_START_RELAY, HIGH);
+void startPump(const char* sourceLog, bool allowDuringSensorFault) {
+  if (pumpRunning) return;
+  if (faultActive && !(allowDuringSensorFault && faultReason == "SENSOR")) return;
+#if MOTOR_TYPE_SUBMERSIBLE
+  digitalWrite(PIN_STOP_RELAY, RELAY_OFF);
+  digitalWrite(PIN_START_RELAY, RELAY_ON);
   startPulseActive = true;
   stopPulseActive = false;
   pulseStartTime = millis();
+#else
+  // Normal Motor: IN1 relay stays energized (circuit closed) while motor is ON
+  digitalWrite(PIN_STOP_RELAY, RELAY_OFF);
+  digitalWrite(PIN_START_RELAY, RELAY_ON);
+  startPulseActive = false;
+  stopPulseActive = false;
+#endif
 
   pumpRunning = true;
   pumpStartEpochMs = millis();
   deviceData.runtime.totalPumpStarts++;
   saveEEPROM();
 
-  if (deviceData.user.dryRunEnabled && sensorInitialized) {
+  if (deviceData.user.dryRunEnabled && sensorInitialized && !faultActive) {
     dryRunState = DR_MONITORING;
     dryRunBaselineLevel = waterLevelPercent;
     dryRunWindowStartMs = millis();
@@ -509,11 +557,19 @@ void startPump(const char* sourceLog) {
 
 void stopPump(const char* sourceLog) {
   if (!pumpRunning && !startPulseActive) return;
-  digitalWrite(PIN_START_RELAY, LOW);
-  digitalWrite(PIN_STOP_RELAY, HIGH);
+#if MOTOR_TYPE_SUBMERSIBLE
+  digitalWrite(PIN_START_RELAY, RELAY_OFF);
+  digitalWrite(PIN_STOP_RELAY, RELAY_ON);
   stopPulseActive = true;
   startPulseActive = false;
   pulseStartTime = millis();
+#else
+  // Normal Motor: IN1 relay de-energizes (circuit open) when motor is OFF
+  digitalWrite(PIN_START_RELAY, RELAY_OFF);
+  digitalWrite(PIN_STOP_RELAY, RELAY_OFF);
+  startPulseActive = false;
+  stopPulseActive = false;
+#endif
 
   if (pumpRunning) {
     unsigned long runSec = (millis() - pumpStartEpochMs) / 1000UL;
@@ -591,7 +647,8 @@ void updateSensor() {
   sensorValidCount = 0;
 
   if (valid < 3) {
-    if (++consecutiveSensorErrors >= SENSOR_FAULT_LIMIT && (!faultActive || faultReason != "SENSOR")) {
+    if (consecutiveSensorErrors < SENSOR_FAULT_LIMIT) consecutiveSensorErrors++;
+    if (consecutiveSensorErrors >= SENSOR_FAULT_LIMIT && (!faultActive || faultReason != "SENSOR")) {
       faultActive = true;
       faultReason = "SENSOR";
       stopPump("Sensor Fault");
@@ -929,9 +986,18 @@ void updateButton() {
         if (currentMode == MODE_AUTO) triggerLedFeedback(false, true, false, 900);  // 2x Green flash
         else triggerLedFeedback(false, true, true, 900);                            // 2x Cyan flash
       } else {
-        // Short press (<2s) -> Cancel SmartConfig OR Clear Fault/Cooldown OR Toggle Pump ON/OFF
+        // Short press (<2s) -> Cancel SmartConfig OR Manual Override during Sensor Fault OR Clear Fault/Cooldown OR Toggle Pump ON/OFF
         if (smartConfigActive) {
           stopSmartConfigMode("Cancelled by Button");
+        } else if (faultActive && faultReason == "SENSOR") {
+          // Even during Sensor Fault, allow direct push-button ON/OFF while warning LED stays active
+          if (pumpRunning) {
+            stopPump("Hardware Button (Sensor Fault)");
+            if (currentMode == MODE_AUTO) { manualOverride = false; overrideActive = true; }
+          } else {
+            startPump("Hardware Button (Sensor Fault)", true);
+            if (currentMode == MODE_AUTO) { manualOverride = true; overrideActive = true; }
+          }
         } else if (faultActive || dryRunState == DR_COOLDOWN) {
           clearSystemFault("Hardware Button");
         } else if (pumpRunning) {
@@ -1032,12 +1098,15 @@ void connectHomeWiFi(bool blockingBoot) {
     WiFi.scanDelete();
     staScanInProgress = false;
   }
-  Serial.println("[WIFI] Connecting to: " + String(deviceData.wifi.staSsid));
+  const char* staPass = (strlen(deviceData.wifi.staPassword) > 0) ? deviceData.wifi.staPassword : nullptr;
+  Serial.println("[WIFI] Connecting to: " + String(deviceData.wifi.staSsid) + (staPass ? " (Secured)" : " (Open)"));
   if (!apFallbackActive) WiFi.mode(WIFI_STA);
   else WiFi.mode(WIFI_AP_STA);
+  WiFi.setSleepMode(WIFI_NONE_SLEEP);
   WiFi.setAutoReconnect(true);
   WiFi.disconnect(false);
-  WiFi.begin(deviceData.wifi.staSsid, deviceData.wifi.staPassword);
+  if (staPass) WiFi.begin(deviceData.wifi.staSsid, staPass);
+  else WiFi.begin(deviceData.wifi.staSsid);
   staConnectWaitUntilMs = millis() + STA_CONNECT_WINDOW_MS;
 
   if (blockingBoot) {
@@ -1068,6 +1137,22 @@ void connectHomeWiFi(bool blockingBoot) {
 void updateWiFiConnectivity() {
   if (smartConfigActive) return;
   unsigned long now = millis();
+
+  // Non-blocking deferred Wi-Fi join triggered from /api/wifi after HTTP 200 finishes flushing
+  if (pendingWifiConnect && (long)(now - pendingWifiConnectAtMs) >= 0) {
+    pendingWifiConnect = false;
+    // Drop SoftAP before associating to eliminate ESP8266 AP/STA channel-hop delays
+    if (apFallbackActive) {
+      WiFi.softAPdisconnect(true);
+      apFallbackActive = false;
+    }
+    wasWiFiConnected = false;
+    staDisconnectedSince = now;
+    staScanMissCount = 0;
+    lastStaScanTime = now;
+    connectHomeWiFi(false);
+    return;
+  }
 
   if (WiFi.status() == WL_CONNECTED) {
     if (staScanInProgress) {
@@ -1101,8 +1186,8 @@ void updateWiFiConnectivity() {
     staDisconnectedSince = now;
     staConnectWaitUntilMs = 0;
     staScanMissCount = 0;
-    // Start looking for the network quickly (after 3s) instead of waiting a full interval
-    lastStaScanTime = (now > (STA_SCAN_INTERVAL_MS - 3000)) ? (now - (STA_SCAN_INTERVAL_MS - 3000)) : 0;
+    // Start looking for the network quickly (after 2s) instead of waiting a full interval
+    lastStaScanTime = (now > (STA_SCAN_INTERVAL_MS - 2000)) ? (now - (STA_SCAN_INTERVAL_MS - 2000)) : 0;
     Serial.println("[WIFI] Connection lost — background auto-reconnect enabled.");
   }
 
@@ -1118,6 +1203,8 @@ void updateWiFiConnectivity() {
 
   // Wait for an active association attempt to finish DHCP before scanning again
   if (staConnectWaitUntilMs > 0 && (long)(staConnectWaitUntilMs - now) > 0) return;
+
+  const char* staPass = (strlen(deviceData.wifi.staPassword) > 0) ? deviceData.wifi.staPassword : nullptr;
 
   // Check results of a running non-blocking background scan
   if (staScanInProgress) {
@@ -1149,23 +1236,24 @@ void updateWiFiConnectivity() {
       // Reset stale STA state without dropping SoftAP, then lock directly to channel & BSSID
       WiFi.disconnect(false);
       WiFi.setAutoReconnect(true);
-      WiFi.begin(deviceData.wifi.staSsid, deviceData.wifi.staPassword, ch, bssid, true);
+      WiFi.begin(deviceData.wifi.staSsid, staPass, ch, bssid, true);
       staConnectWaitUntilMs = now + STA_CONNECT_WINDOW_MS;
     } else {
       WiFi.scanDelete();
-      // Fallback every 3rd scan (30s) in case the router uses a hidden SSID
+      // Fallback every 3rd scan in case the router uses a hidden SSID
       if (++staScanMissCount >= 3) {
         staScanMissCount = 0;
         Serial.println("[WIFI] Hidden-SSID fallback connect attempt...");
         WiFi.disconnect(false);
-        WiFi.begin(deviceData.wifi.staSsid, deviceData.wifi.staPassword);
+        if (staPass) WiFi.begin(deviceData.wifi.staSsid, staPass);
+        else WiFi.begin(deviceData.wifi.staSsid);
         staConnectWaitUntilMs = now + STA_CONNECT_WINDOW_MS;
       }
     }
     return;
   }
 
-  // Launch non-blocking background scan every 10 seconds
+  // Launch non-blocking background scan
   if (now - lastStaScanTime >= STA_SCAN_INTERVAL_MS) {
     lastStaScanTime = now;
     int res = WiFi.scanNetworks(true, false); // async=true (non-blocking)
@@ -1174,7 +1262,8 @@ void updateWiFiConnectivity() {
     } else {
       // If async scan could not start (e.g. radio busy), try direct reconnect
       WiFi.disconnect(false);
-      WiFi.begin(deviceData.wifi.staSsid, deviceData.wifi.staPassword);
+      if (staPass) WiFi.begin(deviceData.wifi.staSsid, staPass);
+      else WiFi.begin(deviceData.wifi.staSsid);
       staConnectWaitUntilMs = now + STA_CONNECT_WINDOW_MS;
     }
   }
@@ -1656,7 +1745,9 @@ void runPendingCleanBootOta() {
   Serial.println("[OTA-BOOT] Clean-Boot OTA mode active! Connecting Wi-Fi only...");
   WiFi.persistent(false);
   WiFi.mode(WIFI_STA);
-  WiFi.begin(deviceData.wifi.staSsid, deviceData.wifi.staPassword);
+  const char* otaPass = (strlen(deviceData.wifi.staPassword) > 0) ? deviceData.wifi.staPassword : nullptr;
+  if (otaPass) WiFi.begin(deviceData.wifi.staSsid, otaPass);
+  else WiFi.begin(deviceData.wifi.staSsid);
 
   unsigned long startMs = millis();
   while (WiFi.status() != WL_CONNECTED && (millis() - startMs) < 15000UL) {
@@ -2126,11 +2217,13 @@ void setupWebServer() {
   server.on("/api/status", HTTP_GET, []() {
     String sStatus = (faultActive && faultReason == "SENSOR") ? "Fault" : (sensorInitialized ? "Online" : "Offline");
     String ipStr = (WiFi.status() == WL_CONNECTED) ? WiFi.localIP().toString() : WiFi.softAPIP().toString();
-    String json = "{\"serial\":\"" + String(deviceData.factory.serialNumber) +
-      "\",\"deviceId\":\"" + String(deviceData.factory.deviceId) +
-      "\",\"hw\":\"" + String(deviceData.factory.hardwareRevision) +
-      "\",\"fw\":\"" + String(FIRMWARE_VERSION) +
-      "\",\"wifi\":\"" + (WiFi.status() == WL_CONNECTED ? WiFi.SSID() : String("Offline AP")) +
+    String json = "{\"serial\":\"" + escapeJsonString(String(deviceData.factory.serialNumber)) +
+      "\",\"deviceId\":\"" + escapeJsonString(String(deviceData.factory.deviceId)) +
+      "\",\"hw\":\"" + escapeJsonString(String(deviceData.factory.hardwareRevision)) +
+      "\",\"fw\":\"" + escapeJsonString(String(FIRMWARE_VERSION)) +
+      "\",\"wifi\":\"" + escapeJsonString(WiFi.status() == WL_CONNECTED ? WiFi.SSID() : String("Offline AP")) +
+      "\",\"savedSsid\":\"" + escapeJsonString(String(deviceData.wifi.staSsid)) +
+      "\",\"savedPass\":\"" + escapeJsonString(String(deviceData.wifi.staPassword)) +
       "\",\"ip\":\"" + ipStr +
       "\",\"level\":" + String(waterLevelPercent, 1) +
       ",\"dist\":" + String(filteredDistance, 1) +
@@ -2145,7 +2238,7 @@ void setupWebServer() {
       ",\"claimed\":" + String(deviceClaimed ? "true" : "false") +
       ",\"starts\":" + String(deviceData.runtime.totalPumpStarts) +
       ",\"runSec\":" + String(deviceData.runtime.totalPumpRuntimeSeconds) +
-      ",\"fbErr\":\"" + lastFirebaseError +
+      ",\"fbErr\":\"" + escapeJsonString(lastFirebaseError) +
       "\",\"heap\":" + String(ESP.getFreeHeap()) + "}";
     server.send(200, "application/json", json);
   });
@@ -2169,10 +2262,22 @@ void setupWebServer() {
       staScanInProgress = false;
     }
     int n = min((int)WiFi.scanNetworks(), 15);
+    bool details = (server.arg("details") == "1");
     String arr = "[";
+    bool first = true;
     for (int i = 0; i < n; i++) {
-      if (i > 0) arr += ",";
-      arr += "\"" + WiFi.SSID(i) + "\"";
+      String ssid = WiFi.SSID(i);
+      if (ssid.length() == 0) continue;
+      if (!first) arr += ",";
+      first = false;
+      if (details) {
+        bool isOpen = (WiFi.encryptionType(i) == ENC_TYPE_NONE);
+        arr += "{\"ssid\":\"" + escapeJsonString(ssid) +
+               "\",\"rssi\":" + String(WiFi.RSSI(i)) +
+               ",\"open\":" + String(isOpen ? "true" : "false") + "}";
+      } else {
+        arr += "\"" + escapeJsonString(ssid) + "\"";
+      }
     }
     arr += "]";
     WiFi.scanDelete();
@@ -2205,6 +2310,7 @@ void setupWebServer() {
       deviceData.wifi.staSsid[0] = '\0';
       deviceData.wifi.staPassword[0] = '\0';
       saveEEPROM();
+      pendingWifiConnect = false;
       WiFi.disconnect();
       enterFallbackAP();
       server.send(200, "text/plain", "Wi-Fi cleared");
@@ -2218,8 +2324,9 @@ void setupWebServer() {
     deviceData.wifi.version = FLOSYNC_CONFIG_VERSION;
     saveEEPROM();
     server.send(200, "text/plain", "Wi-Fi saved! Hub is connecting...");
-    delay(150);
-    connectHomeWiFi(false);
+    // Non-blocking deferred STA join so HTTP 200 flushes cleanly before SoftAP drops
+    pendingWifiConnect = true;
+    pendingWifiConnectAtMs = millis() + 350;
   });
 
   server.on("/api/config", HTTP_POST, []() {
@@ -2271,18 +2378,24 @@ void setup() {
   Serial.begin(115200);
   delay(200);
   Serial.println("\n=== FloSync Hub " FIRMWARE_VERSION " ===");
+  Serial.println("[CFG] Motor Unit    : " + String(MOTOR_TYPE_SUBMERSIBLE ? "SUBMERSIBLE (Dual-Relay Pulse)" : "NORMAL MOTOR (IN1 Direct Latch)"));
+  Serial.println("[CFG] Relay Logic   : " + String(RELAY_ACTIVE_LOW ? "ACTIVE-LOW (Idle=HIGH, Active=LOW)" : "ACTIVE-HIGH (Idle=LOW, Active=HIGH)"));
+
+  // Pre-load relay outputs to OFF BEFORE pinMode(..., OUTPUT) to prevent Active-LOW boot chatter
+  digitalWrite(PIN_START_RELAY, RELAY_OFF);
+  digitalWrite(PIN_STOP_RELAY, RELAY_OFF);
+  pinMode(PIN_START_RELAY, OUTPUT);
+  pinMode(PIN_STOP_RELAY, OUTPUT);
+  digitalWrite(PIN_START_RELAY, RELAY_OFF);
+  digitalWrite(PIN_STOP_RELAY, RELAY_OFF);
 
   pinMode(PIN_TRIG, OUTPUT);
   pinMode(PIN_ECHO, INPUT);
-  pinMode(PIN_START_RELAY, OUTPUT);
-  pinMode(PIN_STOP_RELAY, OUTPUT);
   pinMode(PIN_BUTTON, INPUT_PULLUP);
   pinMode(PIN_LED_RED, OUTPUT);
   pinMode(PIN_LED_GREEN, OUTPUT);
   pinMode(PIN_LED_BLUE, OUTPUT);
 
-  digitalWrite(PIN_START_RELAY, LOW);
-  digitalWrite(PIN_STOP_RELAY, LOW);
   setLED(true, true, true); // Brief White boot indicator
 
   stableButtonState = digitalRead(PIN_BUTTON);
@@ -2291,10 +2404,16 @@ void setup() {
   loadEEPROM();
 
   if (deviceData.runtime.lastPumpRunning) {
+#if MOTOR_TYPE_SUBMERSIBLE
     Serial.println("[SAFETY] Power restored after active run -> safe STOP pulse.");
-    digitalWrite(PIN_STOP_RELAY, HIGH);
+    digitalWrite(PIN_STOP_RELAY, RELAY_ON);
     delay(RELAY_PULSE_MS);
-    digitalWrite(PIN_STOP_RELAY, LOW);
+    digitalWrite(PIN_STOP_RELAY, RELAY_OFF);
+#else
+    Serial.println("[SAFETY] Power restored after active run -> keeping IN1 relay OFF.");
+    digitalWrite(PIN_START_RELAY, RELAY_OFF);
+    digitalWrite(PIN_STOP_RELAY, RELAY_OFF);
+#endif
     deviceData.runtime.lastPumpRunning = false;
     saveEEPROM();
   }

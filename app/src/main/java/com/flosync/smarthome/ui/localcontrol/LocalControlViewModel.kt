@@ -2,10 +2,12 @@ package com.flosync.smarthome.ui.localcontrol
 
 import android.app.Application
 import android.content.Context
+import android.content.Intent
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.flosync.smarthome.ui.onboarding.HubApProvisioningClient
 import com.flosync.smarthome.ui.onboarding.HubQrParser
+import com.flosync.smarthome.ui.onboarding.WifiDisabledException
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.database.FirebaseDatabase
 import com.google.firebase.database.ktx.getValue
@@ -40,6 +42,8 @@ class LocalControlViewModel(application: Application) : AndroidViewModel(applica
         prefillHubApSsidFromCloud()
     }
 
+    fun createEnableWifiIntent(): Intent = apClient.createEnableWifiIntent()
+
     private fun prefillHubApSsidFromCloud() {
         val uid = auth.currentUser?.uid ?: return
         viewModelScope.launch {
@@ -65,6 +69,7 @@ class LocalControlViewModel(application: Application) : AndroidViewModel(applica
             is LocalControlEvent.ApSsidChanged -> _uiState.update { it.copy(apSsid = event.value) }
             is LocalControlEvent.ApPasswordChanged -> _uiState.update { it.copy(apPassword = event.value) }
             is LocalControlEvent.QrScanned -> handleQrScanned(event.rawValue)
+            LocalControlEvent.WifiPanelResultReturned -> handleWifiPanelReturned()
             LocalControlEvent.ConnectToHubAp -> connectAutomatically()
             LocalControlEvent.ConnectAlreadyOnHubAp -> connectAlreadyOnAp()
             LocalControlEvent.ToggleMotor -> toggleMotor()
@@ -72,6 +77,26 @@ class LocalControlViewModel(application: Application) : AndroidViewModel(applica
             LocalControlEvent.ClearFault -> clearFault()
             LocalControlEvent.Disconnect -> disconnect()
             LocalControlEvent.ClearMessages -> _uiState.update { it.copy(error = null, successMessage = null) }
+        }
+    }
+
+    private fun handleWifiPanelReturned() {
+        _uiState.update { it.copy(requestEnableWifiPanel = false) }
+        viewModelScope.launch {
+            val enabled = apClient.waitForWifiEnabled(4_000L)
+            if (enabled) {
+                if (_uiState.value.apSsid.isNotBlank()) {
+                    connectAutomatically()
+                }
+            } else {
+                _uiState.update {
+                    it.copy(
+                        isConnecting = false,
+                        statusMessage = "",
+                        error = "Phone Wi-Fi is still off. Turn on Wi-Fi and tap Connect."
+                    )
+                }
+            }
         }
     }
 
@@ -100,6 +125,29 @@ class LocalControlViewModel(application: Application) : AndroidViewModel(applica
         saveApPrefs(ssid, pass)
 
         viewModelScope.launch {
+            if (!apClient.isWifiEnabled()) {
+                _uiState.update {
+                    it.copy(
+                        isConnecting = true,
+                        error = null,
+                        statusMessage = "Turning on phone Wi-Fi..."
+                    )
+                }
+                if (apClient.tryEnableWifiDirectly()) {
+                    apClient.waitForWifiEnabled(5_000L)
+                }
+                if (!apClient.isWifiEnabled()) {
+                    _uiState.update {
+                        it.copy(
+                            isConnecting = false,
+                            statusMessage = "",
+                            requestEnableWifiPanel = true
+                        )
+                    }
+                    return@launch
+                }
+            }
+
             _uiState.update {
                 it.copy(
                     isConnecting = true,
@@ -109,6 +157,12 @@ class LocalControlViewModel(application: Application) : AndroidViewModel(applica
             }
             val connectResult = apClient.connectToHubAp(ssid, pass)
             if (connectResult.isFailure) {
+                if (connectResult.exceptionOrNull() is WifiDisabledException) {
+                    _uiState.update {
+                        it.copy(isConnecting = false, statusMessage = "", requestEnableWifiPanel = true)
+                    }
+                    return@launch
+                }
                 _uiState.update {
                     it.copy(
                         isConnecting = false,
@@ -119,7 +173,7 @@ class LocalControlViewModel(application: Application) : AndroidViewModel(applica
                 }
                 return@launch
             }
-            delay(500)
+            delay(450)
             verifyAndStartPolling()
         }
     }
@@ -268,6 +322,11 @@ class LocalControlViewModel(application: Application) : AndroidViewModel(applica
         pollingJob?.cancel()
         pollingJob = null
         apClient.disconnectFromHubAp()
+        try {
+            database.goOffline()
+            database.goOnline()
+        } catch (_: Exception) {
+        }
         _uiState.update {
             it.copy(
                 isConnecting = false,

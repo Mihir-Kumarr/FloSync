@@ -10,6 +10,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -29,6 +30,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -189,36 +191,38 @@ fun AuthScreen(
                             testTag = "auth_email_input"
                         )
 
-                        AuthTextField(
-                            value = uiState.password,
-                            onValueChange = { authViewModel.onEvent(AuthEvent.PasswordChanged(it)) },
-                            label = "Password",
-                            leadingIcon = Icons.Filled.Lock,
-                            isPassword = true,
-                            testTag = "auth_password_input"
-                        )
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            AuthTextField(
+                                value = uiState.password,
+                                onValueChange = { authViewModel.onEvent(AuthEvent.PasswordChanged(it)) },
+                                label = "Password",
+                                leadingIcon = Icons.Filled.Lock,
+                                isPassword = true,
+                                testTag = "auth_password_input"
+                            )
 
-                        if (uiState.isLoginScreen) {
-                            Box(
-                                modifier = Modifier.fillMaxWidth(),
-                                contentAlignment = Alignment.CenterEnd
-                            ) {
-                                TextButton(
-                                    onClick = { showForgotPasswordDialog = true },
-                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
-                                    modifier = Modifier.testTag("auth_forgot_password_button")
+                            if (uiState.isLoginScreen) {
+                                Box(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    contentAlignment = Alignment.CenterEnd
                                 ) {
                                     Text(
                                         text = "Forgot Password?",
                                         style = MaterialTheme.typography.labelMedium,
                                         fontWeight = FontWeight.SemiBold,
-                                        color = MaterialTheme.colorScheme.primary
+                                        color = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .clickable { showForgotPasswordDialog = true }
+                                            .padding(horizontal = 6.dp, vertical = 6.dp)
+                                            .testTag("auth_forgot_password_button")
                                     )
                                 }
                             }
                         }
-
-                        Spacer(modifier = Modifier.height(2.dp))
 
                         Button(
                             onClick = { authViewModel.onEvent(AuthEvent.Submit) },

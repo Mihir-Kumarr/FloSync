@@ -147,32 +147,43 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
                     resolvedHubStatus = "Online"
                 }
 
-                val resolvedSensorStatus = when {
-                    !explicitSensorStatus.isNullOrBlank() -> explicitSensorStatus
-                    fault && faultReason.equals("SENSOR", ignoreCase = true) -> "Fault"
-                    legacySonarConn == "PONG" -> "Online"
-                    hubConnection == "PONG" -> "Online"
-                    else -> "Offline"
+                val isHubCurrentlyOnline = resolvedHubStatus.equals("Online", ignoreCase = true)
+                val resolvedSensorStatus = if (!isHubCurrentlyOnline) {
+                    "Offline"
+                } else {
+                    when {
+                        !explicitSensorStatus.isNullOrBlank() -> explicitSensorStatus
+                        fault && faultReason.equals("SENSOR", ignoreCase = true) -> "Fault"
+                        legacySonarConn == "PONG" -> "Online"
+                        hubConnection == "PONG" -> "Online"
+                        else -> "Offline"
+                    }
                 }
 
                 // Track live pump fill session & record completed cycles for Analytics
-                trackFillSession(
-                    isMotorOn = motState,
-                    waterLevel = waterLevel,
-                    tankCapacity = capacity,
-                    lastRunDuration = lastRun,
-                    minLevel = minWaterLevel,
-                    maxLevel = maxWaterLevel
-                )
+                if (isHubCurrentlyOnline) {
+                    trackFillSession(
+                        isMotorOn = motState,
+                        waterLevel = waterLevel,
+                        tankCapacity = capacity,
+                        lastRunDuration = lastRun,
+                        minLevel = minWaterLevel,
+                        maxLevel = maxWaterLevel
+                    )
+                }
 
-                val etaMin = computeEstimatedMinutesToFull(
-                    isMotorOn = motState,
-                    sensorStatus = resolvedSensorStatus,
-                    waterLevel = waterLevel,
-                    minLevel = minWaterLevel,
-                    maxLevel = maxWaterLevel,
-                    lastRunDuration = lastRun
-                )
+                val etaMin = if (isHubCurrentlyOnline) {
+                    computeEstimatedMinutesToFull(
+                        isMotorOn = motState,
+                        sensorStatus = resolvedSensorStatus,
+                        waterLevel = waterLevel,
+                        minLevel = minWaterLevel,
+                        maxLevel = maxWaterLevel,
+                        lastRunDuration = lastRun
+                    )
+                } else {
+                    null
+                }
 
                 val updateAvailable = latestReleaseVersion.isNotBlank() &&
                     latestReleaseUrl.isNotBlank() &&
@@ -363,7 +374,13 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
                 delay(pongTimeoutMs)
 
                 if (isWaitingForHubPong) {
-                    _uiState.update { it.copy(hubStatus = "Offline") }
+                    _uiState.update {
+                        it.copy(
+                            hubStatus = "Offline",
+                            sensorStatus = "Offline",
+                            estimatedMinutesToFull = null
+                        )
+                    }
                     val s = _uiState.value
                     FloSyncAlertNotifier.evaluateAndNotify(
                         getApplication(),
@@ -376,7 +393,7 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
                             isFault = s.fault,
                             faultReason = s.faultReason,
                             dryRunState = s.dryRunState,
-                            sensorStatus = s.sensorStatus
+                            sensorStatus = "Offline"
                         )
                     )
                 }

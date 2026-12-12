@@ -6,6 +6,7 @@ sealed interface LocalControlEvent {
     data class ApSsidChanged(val value: String) : LocalControlEvent
     data class ApPasswordChanged(val value: String) : LocalControlEvent
     data class QrScanned(val rawValue: String) : LocalControlEvent
+    object WifiPanelResultReturned : LocalControlEvent
     object ConnectToHubAp : LocalControlEvent
     object ConnectAlreadyOnHubAp : LocalControlEvent
     object ToggleMotor : LocalControlEvent
@@ -19,6 +20,7 @@ data class LocalControlUiState(
     val apSsid: String = "",
     val apPassword: String = "",
     val supportsAutoApSwitch: Boolean = true,
+    val requestEnableWifiPanel: Boolean = false,
     val isConnecting: Boolean = false,
     val isConnected: Boolean = false,
     val isSendingCommand: Boolean = false,

@@ -410,7 +410,8 @@ private fun BentoDashboardContent(
                 progress = uiState.waterLevel,
                 tankCapacity = uiState.tankCapacity,
                 isMotorOn = uiState.isMotorOn,
-                sensorStatus = uiState.sensorStatus,
+                sensorStatus = if (isHubOffline) "Offline" else uiState.sensorStatus,
+                isHubOnline = !isHubOffline,
                 dryRunEnabled = uiState.dryRunEnabled,
                 dryRunState = uiState.dryRunState,
                 estimatedMinutesToFull = uiState.estimatedMinutesToFull

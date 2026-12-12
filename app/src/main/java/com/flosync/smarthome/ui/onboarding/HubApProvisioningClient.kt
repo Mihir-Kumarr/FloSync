@@ -1,13 +1,17 @@
 package com.flosync.smarthome.ui.onboarding
 
 import android.content.Context
+import android.content.Intent
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import android.net.wifi.WifiManager
 import android.net.wifi.WifiNetworkSpecifier
 import android.os.Build
+import android.provider.Settings
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -22,12 +26,24 @@ import java.net.URL
 import java.net.URLEncoder
 import kotlin.coroutines.resume
 
+class WifiDisabledException(
+    message: String = "Phone Wi-Fi is turned off. Turn on Wi-Fi to connect to your FloSync Hub."
+) : IllegalStateException(message)
+
 data class HubApStatus(
     val serialNumber: String,
     val deviceId: String,
     val firmwareVersion: String,
     val hardwareRevision: String,
-    val isClaimed: Boolean
+    val isClaimed: Boolean,
+    val savedWifiSsid: String = "",
+    val savedWifiPassword: String = ""
+)
+
+data class ScannedWifiNetwork(
+    val ssid: String,
+    val isOpen: Boolean = false,
+    val rssi: Int = -65
 )
 
 data class HubApFullStatus(
@@ -36,6 +52,8 @@ data class HubApFullStatus(
     val hardwareRevision: String = "",
     val firmwareVersion: String = "",
     val wifiSsid: String = "",
+    val savedWifiSsid: String = "",
+    val savedWifiPassword: String = "",
     val ipAddress: String = "",
     val waterLevel: Int = 0,
     val distanceCm: Int = -1,
@@ -58,11 +76,18 @@ class HubApProvisioningClient(context: Context) {
         private const val CONNECT_TIMEOUT_MS = 35_000L
         private const val HTTP_TIMEOUT_MS = 10_000
         private const val SCAN_TIMEOUT_MS = 16_000
+        private const val WIFI_CACHE_PREFS = "flosync_home_wifi_cache"
+        private const val KEY_PASS_PREFIX = "pass_"
+        private const val KEY_LAST_SSID = "last_home_ssid"
     }
 
     private val appContext = context.applicationContext
     private val connectivityManager =
         appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+    private val wifiManager =
+        appContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+    private val wifiCachePrefs =
+        appContext.getSharedPreferences(WIFI_CACHE_PREFS, Context.MODE_PRIVATE)
 
     @Volatile
     private var activeCallback: ConnectivityManager.NetworkCallback? = null
@@ -72,11 +97,85 @@ class HubApProvisioningClient(context: Context) {
 
     fun supportsAutomaticApConnection(): Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
 
+    fun isWifiEnabled(): Boolean {
+        return try {
+            wifiManager.isWifiEnabled
+        } catch (_: Exception) {
+            true
+        }
+    }
+
+    /**
+     * Enables Wi-Fi directly on Android 9 and below.
+     * On Android 10+ (API 29+), Android requires showing the native Settings Panel (`createEnableWifiIntent()`).
+     */
+    fun tryEnableWifiDirectly(): Boolean {
+        if (isWifiEnabled()) return true
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            return try {
+                @Suppress("DEPRECATION")
+                wifiManager.setWifiEnabled(true)
+            } catch (_: Exception) {
+                false
+            }
+        }
+        return false
+    }
+
+    fun createEnableWifiIntent(): Intent {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            Intent(Settings.Panel.ACTION_WIFI)
+        } else {
+            Intent(Settings.ACTION_WIFI_SETTINGS)
+        }
+    }
+
+    suspend fun waitForWifiEnabled(timeoutMs: Long = 6_000L): Boolean {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            if (isWifiEnabled()) return true
+            delay(250L)
+        }
+        return isWifiEnabled()
+    }
+
+    fun rememberHomeWifiCredentials(ssid: String, password: String) {
+        val trimmed = ssid.trim()
+        if (trimmed.isEmpty()) return
+        wifiCachePrefs.edit()
+            .putString(KEY_LAST_SSID, trimmed)
+            .putString(KEY_PASS_PREFIX + trimmed, password)
+            .apply()
+    }
+
+    fun getRememberedHomeWifiPassword(ssid: String): String? {
+        val trimmed = ssid.trim()
+        if (trimmed.isEmpty()) return null
+        return if (wifiCachePrefs.contains(KEY_PASS_PREFIX + trimmed)) {
+            wifiCachePrefs.getString(KEY_PASS_PREFIX + trimmed, null)
+        } else {
+            null
+        }
+    }
+
+    fun getLastRememberedHomeSsid(): String {
+        return wifiCachePrefs.getString(KEY_LAST_SSID, "").orEmpty()
+    }
+
     /**
      * Prompts the Android system Wi-Fi Bootstrap sheet to connect directly to the Hub's AP
      * (no Location permission required on Android 10+) and binds this process to the AP network.
      */
     suspend fun connectToHubAp(apSsid: String, apPassword: String): Result<Unit> {
+        if (!isWifiEnabled()) {
+            if (tryEnableWifiDirectly()) {
+                waitForWifiEnabled(5_000L)
+            }
+            if (!isWifiEnabled()) {
+                return Result.failure(WifiDisabledException())
+            }
+        }
+
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
             return Result.failure(
                 IllegalStateException("Automatic AP switching requires Android 10+. Connect to \"$apSsid\" in Wi-Fi Settings and tap Continue.")
@@ -112,7 +211,7 @@ class HubApProvisioningClient(context: Context) {
                         if (cont.isActive) {
                             cont.resume(
                                 Result.failure(
-                                    Exception("Could not connect to Hub Wi-Fi \"$apSsid\". Make sure the Hub is powered on and in AP mode (blue blip LED).")
+                                    Exception("Could not connect to Hub Wi-Fi \"$apSsid\". Make sure the Hub is powered on and in AP mode (magenta blip LED).")
                                 )
                             )
                         }
@@ -177,29 +276,55 @@ class HubApProvisioningClient(context: Context) {
             if (serial.isEmpty()) {
                 throw IllegalStateException("Hub responded without a valid serial number.")
             }
+            val savedSsid = json.optString("savedSsid", "").trim()
+            val savedPass = json.optString("savedPass", "")
+            if (savedSsid.isNotEmpty() && savedPass.isNotEmpty()) {
+                rememberHomeWifiCredentials(savedSsid, savedPass)
+            }
             HubApStatus(
                 serialNumber = serial,
                 deviceId = json.optString("deviceId", "FloSync Hub"),
                 firmwareVersion = json.optString("fw", ""),
                 hardwareRevision = json.optString("hw", "REV-B"),
-                isClaimed = json.optBoolean("claimed", false)
+                isClaimed = json.optBoolean("claimed", false),
+                savedWifiSsid = savedSsid,
+                savedWifiPassword = savedPass
             )
         }
     }
 
-    suspend fun scanAvailableNetworks(): Result<List<String>> = withContext(Dispatchers.IO) {
+    suspend fun scanDetailedNetworks(): Result<List<ScannedWifiNetwork>> = withContext(Dispatchers.IO) {
         runCatching {
-            val body = executeHttpRequest("$HUB_AP_BASE_URL/api/scan", "GET", SCAN_TIMEOUT_MS)
+            val body = executeHttpRequest("$HUB_AP_BASE_URL/api/scan?details=1", "GET", SCAN_TIMEOUT_MS)
             val array = JSONArray(body)
-            val networks = LinkedHashSet<String>()
+            val bestBySsid = LinkedHashMap<String, ScannedWifiNetwork>()
             for (i in 0 until array.length()) {
-                val ssid = array.optString(i, "").trim()
-                if (ssid.isNotEmpty()) {
-                    networks.add(ssid)
+                val obj = array.optJSONObject(i)
+                val entry = if (obj != null) {
+                    val ssid = obj.optString("ssid", "").trim()
+                    if (ssid.isEmpty()) continue
+                    ScannedWifiNetwork(
+                        ssid = ssid,
+                        isOpen = obj.optBoolean("open", false),
+                        rssi = obj.optInt("rssi", -65)
+                    )
+                } else {
+                    val ssid = array.optString(i, "").trim()
+                    if (ssid.isEmpty()) continue
+                    // Older firmware fallback: security unknown, default to secured=false/open=false
+                    ScannedWifiNetwork(ssid = ssid, isOpen = false, rssi = -65)
+                }
+                val existing = bestBySsid[entry.ssid]
+                if (existing == null || entry.rssi > existing.rssi) {
+                    bestBySsid[entry.ssid] = entry
                 }
             }
-            networks.toList()
+            bestBySsid.values.sortedByDescending { it.rssi }
         }
+    }
+
+    suspend fun scanAvailableNetworks(): Result<List<String>> {
+        return scanDetailedNetworks().map { list -> list.map { it.ssid } }
     }
 
     suspend fun saveHomeWifi(ssid: String, password: String): Result<String> = withContext(Dispatchers.IO) {
@@ -207,7 +332,7 @@ class HubApProvisioningClient(context: Context) {
             val encodedSsid = URLEncoder.encode(ssid, "UTF-8")
             val encodedPass = URLEncoder.encode(password, "UTF-8")
             val url = "$HUB_AP_BASE_URL/api/wifi?ssid=$encodedSsid&pass=$encodedPass"
-            try {
+            val response = try {
                 executeHttpRequest(url, "POST", HTTP_TIMEOUT_MS)
             } catch (e: Exception) {
                 // ESP8266 immediately begins switching its radio to STA right after writing
@@ -218,6 +343,8 @@ class HubApProvisioningClient(context: Context) {
                     throw e
                 }
             }
+            rememberHomeWifiCredentials(ssid, password)
+            response
         }
     }
 
@@ -226,12 +353,19 @@ class HubApProvisioningClient(context: Context) {
             val body = executeHttpRequest("$HUB_AP_BASE_URL/api/status", "GET", 6_000)
             val json = JSONObject(body)
             val modeText = json.optString("mode", "AUTO")
+            val savedSsid = json.optString("savedSsid", "").trim()
+            val savedPass = json.optString("savedPass", "")
+            if (savedSsid.isNotEmpty() && savedPass.isNotEmpty()) {
+                rememberHomeWifiCredentials(savedSsid, savedPass)
+            }
             HubApFullStatus(
                 serialNumber = json.optString("serial", "").trim(),
                 deviceId = json.optString("deviceId", "FloSync Hub"),
                 hardwareRevision = json.optString("hw", "REV-B"),
                 firmwareVersion = json.optString("fw", ""),
                 wifiSsid = json.optString("wifi", ""),
+                savedWifiSsid = savedSsid,
+                savedWifiPassword = savedPass,
                 ipAddress = json.optString("ip", ""),
                 waterLevel = json.optInt("level", 0).coerceIn(0, 100),
                 distanceCm = json.optInt("dist", -1),

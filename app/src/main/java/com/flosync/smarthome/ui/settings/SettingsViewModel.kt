@@ -94,8 +94,13 @@ class SettingsViewModel : ViewModel() {
                         val wifiSsid = snapshot.child("WiFi/ssid").getValue<String>()
                             ?.ifBlank { "Not Connected" } ?: "Not Connected"
 
-                        val sensorStatus = snapshot.child("sensorStatus").getValue<String>()
+                        val hubDeviceStatus = snapshot.child("deviceStatus").getValue<String>().orEmpty()
+                        val hubConnTest = snapshot.child("connectionTest").getValue<String>().orEmpty()
+                        val isHubOffline = hubDeviceStatus.equals("offline", ignoreCase = true) ||
+                            hubConnTest.equals("PING", ignoreCase = true)
+                        val rawSensorStatus = snapshot.child("sensorStatus").getValue<String>()
                             ?.ifBlank { "Offline" } ?: "Offline"
+                        val sensorStatus = if (isHubOffline) "Offline" else rawSensorStatus
                         val waterLevel = snapshot.child("waterLevel").getValue<Int>() ?: 0
                         val tankCapacity = snapshot.child("config/tankCapacity").getValue<Int>() ?: 1000
 

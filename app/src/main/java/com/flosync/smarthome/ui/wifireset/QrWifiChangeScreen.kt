@@ -54,14 +54,27 @@ fun QrWifiChangeScreen(
     val context = LocalContext.current
 
     var showScanner by remember { mutableStateOf(false) }
+    var scanningHomeWifiQr by remember { mutableStateOf(false) }
     var showOwnerPassword by remember { mutableStateOf(false) }
     var showWifiPassword by remember { mutableStateOf(false) }
+
+    val wifiPanelLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) {
+        viewModel.onEvent(QrWifiChangeEvent.WifiPanelResultReturned)
+    }
+
+    LaunchedEffect(uiState.requestEnableWifiPanel) {
+        if (uiState.requestEnableWifiPanel) {
+            wifiPanelLauncher.launch(viewModel.createEnableWifiIntent())
+        }
+    }
 
     val cameraPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
         if (granted) showScanner = true
-        else Toast.makeText(context, "Camera permission is required to scan the Hub QR code.", Toast.LENGTH_LONG).show()
+        else Toast.makeText(context, "Camera permission is required to scan the QR code.", Toast.LENGTH_LONG).show()
     }
 
     LaunchedEffect(uiState.error) {
@@ -81,7 +94,11 @@ fun QrWifiChangeScreen(
         QrScannerOverlay(
             onQrCodeScanned = { raw ->
                 showScanner = false
-                viewModel.onEvent(QrWifiChangeEvent.QrScanned(raw))
+                if (scanningHomeWifiQr) {
+                    viewModel.onEvent(QrWifiChangeEvent.HomeWifiQrScanned(raw))
+                } else {
+                    viewModel.onEvent(QrWifiChangeEvent.QrScanned(raw))
+                }
             },
             onCameraError = { err ->
                 showScanner = false
@@ -203,6 +220,7 @@ fun QrWifiChangeScreen(
 
                                     Button(
                                         onClick = {
+                                            scanningHomeWifiQr = false
                                             val granted = ContextCompat.checkSelfPermission(
                                                 context,
                                                 Manifest.permission.CAMERA
@@ -431,6 +449,28 @@ fun QrWifiChangeScreen(
                                             .fillMaxWidth()
                                             .testTag("qr_wifi_new_pass_input")
                                     )
+
+                                    OutlinedButton(
+                                        onClick = {
+                                            scanningHomeWifiQr = true
+                                            val granted = ContextCompat.checkSelfPermission(
+                                                context,
+                                                Manifest.permission.CAMERA
+                                            ) == PackageManager.PERMISSION_GRANTED
+                                            if (granted) showScanner = true
+                                            else cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+                                        },
+                                        enabled = !uiState.isBusy,
+                                        shape = RoundedCornerShape(14.dp),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(44.dp)
+                                            .testTag("qr_wifi_scan_home_wifi_qr_button")
+                                    ) {
+                                        Icon(Icons.Filled.QrCodeScanner, contentDescription = null, modifier = Modifier.size(18.dp))
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        Text("Scan Router / Share Wi-Fi QR to Auto-Fill", style = MaterialTheme.typography.labelMedium)
+                                    }
 
                                     Button(
                                         onClick = { viewModel.onEvent(QrWifiChangeEvent.SubmitNewWifi) },
