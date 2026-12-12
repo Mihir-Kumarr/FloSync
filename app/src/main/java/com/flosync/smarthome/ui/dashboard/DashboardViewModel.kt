@@ -471,7 +471,7 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
                 writeLog("Device reset command sent")
                 val resetRef = database.getReference(path).child("reset")
                 resetRef.setValue("True").await()
-                delay(1000)
+                delay(5000)
                 resetRef.setValue("False").await()
             }
         }

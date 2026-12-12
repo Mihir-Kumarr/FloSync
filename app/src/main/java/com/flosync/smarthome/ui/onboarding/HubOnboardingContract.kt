@@ -1,5 +1,7 @@
 package com.flosync.smarthome.ui.onboarding
 
+import com.flosync.smarthome.ui.common.MotorUnitType
+
 enum class OnboardingStep {
     SCAN_QR,
     CONNECTING_AP,
@@ -36,6 +38,7 @@ sealed interface HubOnboardingEvent {
     data class EmailChanged(val value: String) : HubOnboardingEvent
     data class PasswordChanged(val value: String) : HubOnboardingEvent
     data class ManualSerialChanged(val value: String) : HubOnboardingEvent
+    data class SelectMotorType(val motorType: MotorUnitType) : HubOnboardingEvent
     object RecheckHubOnline : HubOnboardingEvent
     object CompleteOnboarding : HubOnboardingEvent
     object GoBackStep : HubOnboardingEvent
@@ -75,6 +78,7 @@ data class HubOnboardingUiState(
     val phoneNumber: String = "",
     val email: String = "",
     val password: String = "",
+    val selectedMotorType: MotorUnitType = MotorUnitType.SUBMERSIBLE,
     val isSubmittingAccount: Boolean = false,
     val isOnboardingComplete: Boolean = false,
     val error: String? = null

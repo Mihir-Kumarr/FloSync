@@ -1,5 +1,7 @@
 package com.flosync.smarthome.ui.settings
 
+import com.flosync.smarthome.ui.common.MotorUnitType
+
 data class SettingsUiState(
     val isLoading: Boolean = true,
     val error: String? = null,
@@ -20,6 +22,7 @@ data class SettingsUiState(
     val dryRunCooldownRemaining: Int = 0,
     val autoResumeMinutes: Int = 120,
     val autoResumeRemainingMin: Int = 0,
+    val motorType: MotorUnitType = MotorUnitType.SUBMERSIBLE,
     val otaEnabled: Boolean = false,
     val latestReleaseVersion: String = "",
     val latestReleaseUrl: String = "",
@@ -32,6 +35,7 @@ data class SettingsUiState(
 sealed interface SettingsEvent {
     data class ToggleOta(val enabled: Boolean) : SettingsEvent
     data class UpdateAutoResumeMinutes(val minutes: Int) : SettingsEvent
+    data class UpdateMotorType(val motorType: MotorUnitType) : SettingsEvent
     object InstallLatestUpdate : SettingsEvent
     object ClearFault : SettingsEvent
     object RebootHub : SettingsEvent

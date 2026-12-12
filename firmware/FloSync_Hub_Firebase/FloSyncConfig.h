@@ -70,8 +70,12 @@ struct UserConfig
   uint16_t autoResumeMinutes;
   uint8_t autoResumeConfigured;
 
+  // Motor unit type: 0 = SUBMERSIBLE (Dual-Relay pulse), 1 = NORMAL (IN1 direct latch)
+  uint8_t motorType;
+  uint8_t motorTypeConfigured;
+
   // Reserved (exact same struct size as v2)
-  uint8_t reserved[13];
+  uint8_t reserved[11];
 };
 
 // ==========================================================
@@ -136,6 +140,9 @@ struct FloSyncEEPROM
 #define DEFAULT_DRY_RUN_MIN_RISE_PCT    2
 #define DEFAULT_DRY_RUN_COOLDOWN_SEC    300
 #define DEFAULT_AUTO_RESUME_MINUTES     120  // Auto re-enable Auto Mode after 2 hours
+
+#define MOTOR_TYPE_VAL_SUBMERSIBLE      0
+#define MOTOR_TYPE_VAL_NORMAL           1
 
 #define DEFAULT_HARDWARE_REVISION       "REV-B"
 

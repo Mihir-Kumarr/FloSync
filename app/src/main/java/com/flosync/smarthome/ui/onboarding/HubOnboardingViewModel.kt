@@ -82,6 +82,9 @@ class HubOnboardingViewModel(application: Application) : AndroidViewModel(applic
             is HubOnboardingEvent.ManualSerialChanged -> _uiState.update {
                 it.copy(serialNumber = event.value, hubCloudStatus = HubCloudStatus.IDLE, error = null)
             }
+            is HubOnboardingEvent.SelectMotorType -> _uiState.update {
+                it.copy(selectedMotorType = event.motorType, error = null)
+            }
             HubOnboardingEvent.RecheckHubOnline -> startWatchingHubInCloud()
             HubOnboardingEvent.CompleteOnboarding -> completeAccountAndClaimHub()
             HubOnboardingEvent.GoBackStep -> handleBackStep()
@@ -802,7 +805,9 @@ class HubOnboardingViewModel(application: Application) : AndroidViewModel(applic
                         "dryRunTimeoutSec" to (unclaimedCfg.child("dryRunTimeoutSec").getValue(Int::class.java) ?: 60),
                         "dryRunMinRisePct" to (unclaimedCfg.child("dryRunMinRisePct").getValue(Int::class.java) ?: 2),
                         "dryRunRetryCooldownSec" to (unclaimedCfg.child("dryRunRetryCooldownSec").getValue(Int::class.java) ?: 300),
-                        "autoResumeMinutes" to (unclaimedCfg.child("autoResumeMinutes").getValue(Int::class.java) ?: 120)
+                        "autoResumeMinutes" to (unclaimedCfg.child("autoResumeMinutes").getValue(Int::class.java) ?: 120),
+                        "motorType" to state.selectedMotorType.firebaseValue,
+                        "update" to "save"
                     )
                 )
 

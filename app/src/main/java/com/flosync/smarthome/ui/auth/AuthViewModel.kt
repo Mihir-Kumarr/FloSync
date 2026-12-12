@@ -172,7 +172,8 @@ class AuthViewModel : ViewModel() {
                         "dryRunEnabled" to initialDryRunEnabled,
                         "dryRunTimeoutSec" to initialDryRunTimeout,
                         "dryRunMinRisePct" to initialDryRunMinRise,
-                        "dryRunRetryCooldownSec" to initialDryRunCooldown
+                        "dryRunRetryCooldownSec" to initialDryRunCooldown,
+                        "motorType" to (unclaimedCfg.child("motorType").getValue(String::class.java) ?: "submersible")
                     )
                 )
                 deviceRef.setValue(initialDevicePayload).await()

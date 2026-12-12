@@ -56,6 +56,8 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.flosync.smarthome.ui.common.AppBackground
+import com.flosync.smarthome.ui.common.ConnectionLayoutCard
+import com.flosync.smarthome.ui.common.MotorTypeSelectorCards
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -941,6 +943,28 @@ private fun AccountDetailsStep(
                     testTag = "onboarding_password_input"
                 )
 
+                Spacer(modifier = Modifier.height(6.dp))
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
+                Spacer(modifier = Modifier.height(2.dp))
+
+                Text(
+                    text = "Select Your Motor Type",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Text(
+                    text = "Choose the motor unit wired to this FloSync Hub so the relays drive your starter safely. You can change this later in Hub Settings.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                MotorTypeSelectorCards(
+                    selectedType = uiState.selectedMotorType,
+                    onSelectType = { onEvent(HubOnboardingEvent.SelectMotorType(it)) },
+                    enabled = !uiState.isSubmittingAccount,
+                    testTagPrefix = "onboarding_motor_type"
+                )
+
                 Spacer(modifier = Modifier.height(4.dp))
 
                 Button(
@@ -970,6 +994,12 @@ private fun AccountDetailsStep(
                 }
             }
         }
+
+        ConnectionLayoutCard(
+            title = "Connection Layout",
+            subtitle = "Verify Variant A (Standard Motor) or Variant B (Submersible) wiring — tap to zoom",
+            testTag = "onboarding_connection_layout_card"
+        )
     }
 }
 

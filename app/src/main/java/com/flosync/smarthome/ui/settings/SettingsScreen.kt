@@ -13,12 +13,14 @@ import androidx.compose.material.icons.filled.AutoMode
 import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.CloudDownload
+import androidx.compose.material.icons.filled.ElectricBolt
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Router
 import androidx.compose.material.icons.filled.Sensors
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.SystemUpdate
+import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material.icons.filled.WifiPassword
 import androidx.compose.material3.*
@@ -32,6 +34,10 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.flosync.smarthome.ui.common.ConnectionLayoutCard
+import com.flosync.smarthome.ui.common.MotorTypeChangeCautionDialog
+import com.flosync.smarthome.ui.common.MotorTypeSelectorCards
+import com.flosync.smarthome.ui.common.MotorUnitType
 import com.flosync.smarthome.ui.theme.LocalFloSyncColors
 
 @Composable
@@ -43,6 +49,7 @@ fun SettingsScreen(
     val context = LocalContext.current
     var showRebootConfirmDialog by remember { mutableStateOf(false) }
     var showOtaConfirmDialog by remember { mutableStateOf(false) }
+    var pendingMotorTypeChange by remember { mutableStateOf<MotorUnitType?>(null) }
 
     val semanticColors = LocalFloSyncColors.current
     val isSensorOnline = uiState.sensorStatus.equals("online", ignoreCase = true)
@@ -61,6 +68,17 @@ fun SettingsScreen(
             Toast.makeText(context, it, Toast.LENGTH_LONG).show()
             settingsViewModel.onEvent(SettingsEvent.ClearMessages)
         }
+    }
+
+    pendingMotorTypeChange?.let { targetType ->
+        MotorTypeChangeCautionDialog(
+            targetType = targetType,
+            onConfirm = {
+                pendingMotorTypeChange = null
+                settingsViewModel.onEvent(SettingsEvent.UpdateMotorType(targetType))
+            },
+            onDismiss = { pendingMotorTypeChange = null }
+        )
     }
 
     if (showRebootConfirmDialog) {
@@ -206,6 +224,7 @@ fun SettingsScreen(
                     DiagnosticDetailRow(Icons.Filled.Router, "Hub Serial Number", uiState.hubSerial.ifBlank { "Unavailable" })
                     DiagnosticDetailRow(Icons.Filled.Memory, "Factory Device ID", uiState.deviceId)
                     DiagnosticDetailRow(Icons.Filled.Build, "Hardware / Firmware", "${uiState.hardwareRevision}  •  ${uiState.firmwareVersion}")
+                    DiagnosticDetailRow(Icons.Filled.ElectricBolt, "Configured Motor Unit", "${uiState.motorType.title} (${uiState.motorType.variantLabel})")
                     DiagnosticDetailRow(Icons.Filled.Wifi, "Home Wi-Fi / Fallback AP", "${uiState.wifiSsid}  •  ${uiState.apSsid}")
                 }
             }
@@ -481,6 +500,95 @@ fun SettingsScreen(
                     }
                 }
             }
+
+            // 4b. Motor Unit Type Card (Changeable with Safety Caution)
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(24.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(18.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.ElectricBolt,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                            Text(
+                                text = "Motor Unit Type",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(50),
+                            color = MaterialTheme.colorScheme.primaryContainer
+                        ) {
+                            Text(
+                                text = if (uiState.motorType == MotorUnitType.SUBMERSIBLE) "Variant B" else "Variant A",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
+
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.45f),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.WarningAmber,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.error,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Text(
+                                text = "Caution: Only change this if your Hub's physical wiring matches the selected motor variant.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onErrorContainer
+                            )
+                        }
+                    }
+
+                    MotorTypeSelectorCards(
+                        selectedType = uiState.motorType,
+                        onSelectType = { chosen ->
+                            if (chosen != uiState.motorType) {
+                                pendingMotorTypeChange = chosen
+                            }
+                        },
+                        testTagPrefix = "settings_motor_type"
+                    )
+                }
+            }
+
+            // 4c. Connection Layout Wiring Diagram Card
+            ConnectionLayoutCard(
+                title = "Connection Layout",
+                subtitle = "Reference wiring for Variant A (Standard Motor) & Variant B (Submersible) — tap to zoom",
+                testTag = "settings_connection_layout_card"
+            )
 
             // 5. Maintenance & Remote OTA Card
             Surface(

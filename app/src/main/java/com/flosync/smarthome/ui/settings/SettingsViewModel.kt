@@ -2,6 +2,7 @@ package com.flosync.smarthome.ui.settings
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.flosync.smarthome.ui.common.MotorUnitType
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.database.DataSnapshot
 import com.google.firebase.database.DatabaseError
@@ -111,6 +112,7 @@ class SettingsViewModel : ViewModel() {
                         val cooldownRem = snapshot.child("dryRunCooldownRemaining").getValue<Int>() ?: 0
                         val autoResumeMinutes = snapshot.child("config/autoResumeMinutes").getValue<Int>() ?: 120
                         val autoResumeRemainingMin = snapshot.child("autoResumeRemainingMin").getValue<Int>() ?: 0
+                        val motorType = MotorUnitType.fromFirebase(snapshot.child("config/motorType").getValue<String>())
                         val otaEnabled = snapshot.child("otaEnabled").getValue<Boolean>() ?: false
                         val otaStatus = snapshot.child("ota/status").getValue<String>()
                             ?.ifBlank { "IDLE" } ?: "IDLE"
@@ -137,6 +139,7 @@ class SettingsViewModel : ViewModel() {
                                 dryRunCooldownRemaining = cooldownRem,
                                 autoResumeMinutes = autoResumeMinutes,
                                 autoResumeRemainingMin = autoResumeRemainingMin,
+                                motorType = motorType,
                                 otaEnabled = otaEnabled,
                                 isUpdateAvailable = computeUpdateAvailable(
                                     fwVer,
@@ -164,6 +167,7 @@ class SettingsViewModel : ViewModel() {
         when (event) {
             is SettingsEvent.ToggleOta -> toggleOta(event.enabled)
             is SettingsEvent.UpdateAutoResumeMinutes -> updateAutoResumeMinutes(event.minutes)
+            is SettingsEvent.UpdateMotorType -> updateMotorType(event.motorType)
             SettingsEvent.InstallLatestUpdate -> installLatestUpdate()
             SettingsEvent.ClearFault -> clearFault()
             SettingsEvent.RebootHub -> rebootHub()
@@ -190,6 +194,28 @@ class SettingsViewModel : ViewModel() {
                         } else {
                             "Auto mode will automatically re-enable after $label in Manual mode."
                         }
+                    )
+                }
+            } catch (e: Exception) {
+                _uiState.update { it.copy(error = e.message) }
+            }
+        }
+    }
+
+    private fun updateMotorType(motorType: MotorUnitType) {
+        val path = devicePath ?: return
+        viewModelScope.launch {
+            try {
+                val updates = mapOf(
+                    "config/motorType" to motorType.firebaseValue,
+                    "config/update" to "save"
+                )
+                database.getReference(path).updateChildren(updates).await()
+                writeLog("Motor unit type changed to ${motorType.title}")
+                _uiState.update {
+                    it.copy(
+                        motorType = motorType,
+                        successMessage = "Motor type set to ${motorType.title}. Syncing safely to Hub..."
                     )
                 }
             } catch (e: Exception) {
@@ -283,7 +309,7 @@ class SettingsViewModel : ViewModel() {
                 val resetRef = database.getReference(path).child("reset")
                 resetRef.setValue("True").await()
                 _uiState.update { it.copy(successMessage = "Reboot command sent to Hub.") }
-                delay(1000)
+                delay(5000)
                 resetRef.setValue("False").await()
             } catch (e: Exception) {
                 _uiState.update { it.copy(error = e.message) }

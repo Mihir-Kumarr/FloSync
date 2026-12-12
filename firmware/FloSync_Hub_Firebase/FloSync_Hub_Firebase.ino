@@ -32,6 +32,7 @@
 #include <EEPROM.h>
 #include <FirebaseESP8266.h>
 #include <time.h>
+#include <Ticker.h>
 #include "FloSyncConfig.h"
 
 // ==========================================================
@@ -39,7 +40,7 @@
 // ==========================================================
 #define FIREBASE_HOST "flosync0-default-rtdb.asia-southeast1.firebasedatabase.app"
 #define FIREBASE_AUTH "gUltr1ookseT3VZqh2oiIJkN0HdbG0SrJyHRojk9"
-#define FIRMWARE_VERSION "2.4.7-wired-fb"
+#define FIRMWARE_VERSION "2.6.0-wired-fb"
 
 #define NTP_GMT_OFFSET_SEC 19800  // UTC+5:30 IST
 #define NTP_DST_OFFSET_SEC 0
@@ -59,7 +60,7 @@
 // ==========================================================
 // MOTOR UNIT TYPE & RELAY POLARITY FLAGS
 // ==========================================================
-// Set MOTOR_TYPE_SUBMERSIBLE to:
+// Default factory motor type (runtime-configurable from the FloSync Android App & saved to EEPROM):
 //   true  -> Submersible Starter (push-button: 500ms pulse on IN1 to START, 500ms pulse on IN2 to STOP)
 //   false -> Normal Motor (direct latch: IN1 closes circuit while ON, opens circuit when OFF; IN2 unused)
 #define MOTOR_TYPE_SUBMERSIBLE true
@@ -88,14 +89,15 @@ const unsigned long STA_BOOT_TIMEOUT_MS        = 12000;
 const unsigned long STA_OFFLINE_AP_DELAY_MS    = 20000;  // Start fallback AP after 20s offline
 const unsigned long STA_SCAN_INTERVAL_MS       = 6000;   // Background scan every 6s when offline
 const unsigned long STA_CONNECT_WINDOW_MS      = 8000;   // Wait 8s for DHCP when SSID found
-const unsigned long FB_TELEMETRY_CHECK_MS      = 1000;
-const unsigned long FB_FAST_MOTOR_POLL_MS      = 350;    // 4-byte keep-alive motor poll (~250-450ms response)
-const unsigned long FB_COMMAND_POLL_MS         = 3000;   // Full JSON poll for settings/OTA/scan/logs
-const unsigned long FB_CLAIM_CHECK_INTERVAL_MS = 15000;
-const unsigned long FB_UNCLAIMED_PING_POLL_MS  = 1500;
-const unsigned long FB_ERROR_BACKOFF_MS        = 10000;
-const unsigned long RUNTIME_SAVE_INTERVAL_MS   = 60000;
-const float WATER_LEVEL_HYSTERESIS_PCT         = 0.7f;
+const unsigned long FB_TELEMETRY_CHECK_MS       = 800;    // Delta telemetry check (~0.8s real-time)
+const unsigned long FB_COOP_GAP_MS              = 120;    // Guaranteed local-CPU breathing gap AFTER every Firebase op
+const unsigned long FB_CLAIM_CHECK_INTERVAL_MS  = 5000;   // Unclaimed -> Claimed check every 5s
+const unsigned long FB_OWNER_VERIFY_INTERVAL_MS = 15000;  // Claimed -> Unclaimed verify every 15s
+const unsigned long FB_UNCLAIMED_PING_POLL_MS   = 800;    // Fast unclaimed PING -> PONG check
+const unsigned long FB_ERROR_BACKOFF_MS         = 5000;
+const unsigned long FB_TRANSIENT_BACKOFF_MS     = 1800;   // Fast recovery on transient TCP/TLS blips
+const unsigned long RUNTIME_SAVE_INTERVAL_MS    = 60000;
+const float WATER_LEVEL_HYSTERESIS_PCT          = 0.7f;
 
 const float MAX_VALID_DISTANCE_CM = 400.0f;
 const float MIN_VALID_DISTANCE_CM = 2.0f;
@@ -144,12 +146,21 @@ unsigned long staDisconnectedSince = 0;
 unsigned long lastStaScanTime = 0;
 unsigned long staConnectWaitUntilMs = 0;
 unsigned long lastTelemetryCheckTime = 0;
-unsigned long lastFastMotorPollTime = 0;
-unsigned long lastCommandPollTime = 0;
+unsigned long lastFbPollTickTime = 0;
 unsigned long lastClaimCheckTime = 0;
+unsigned long lastOwnerVerifyTime = 0;
 unsigned long lastUnclaimedPingPollTime = 0;
 unsigned long fbBackoffUntilMs = 0;
 bool telemetryDirty = true;
+uint8_t fbBootSyncStep = 0;      // 0=config, 1=schedules, 2=next_log_slot, 3=metadata, 4=done
+uint8_t fbPollStep = 0;          // 8-step fast real-time leaf ring
+uint8_t fbBgPollStep = 0;        // 9-step rotating background control leaf ring
+int cachedNextLogSlot = 1;
+bool pendingReboot = false;
+unsigned long pendingRebootAtMs = 0;
+
+enum RemoteWifiScanState : uint8_t { RSCAN_IDLE = 0, RSCAN_SCANNING = 1, RSCAN_UPLOAD_NET = 2, RSCAN_SET_IDLE = 3 };
+RemoteWifiScanState remoteWifiScanState = RSCAN_IDLE;
 
 // Change-driven delta telemetry cache
 bool hasPushedInitialTelemetry = false;
@@ -216,12 +227,17 @@ bool startPulseActive = false;
 bool stopPulseActive = false;
 unsigned long pulseStartTime = 0;
 
-// Button debounce, multi-stage hold & LED feedback state
-bool lastButtonReading = HIGH;
-bool stableButtonState = HIGH;
-bool longPressHandled = false;
-unsigned long lastButtonChange = 0;
-unsigned long buttonPressedAt = 0;
+// Hardware-interrupt button capture (never misses a tap or mis-measures hold during network I/O!)
+volatile bool isrButtonPressed = false;
+volatile unsigned long isrButtonDownMs = 0;
+volatile unsigned long isrLastEdgeMs = 0;
+volatile bool isrHasReleaseEvent = false;
+volatile unsigned long isrReleaseHoldMs = 0;
+volatile bool isrLongResetConsumed = false;
+
+// Cooperative 20ms ESP8266 Ticker keeps relay pulse timing & LED animations smooth mid-HTTPS!
+Ticker realtimeTicker;
+
 unsigned long smartConfigStartedAt = 0;
 unsigned long ledFeedbackUntilMs = 0;
 bool ledFeedbackR = false, ledFeedbackG = false, ledFeedbackB = false;
@@ -296,6 +312,16 @@ void applyDefaultUserConfig() {
   deviceData.user.dryRunRetryCooldownSec = DEFAULT_DRY_RUN_COOLDOWN_SEC;
   deviceData.user.autoResumeMinutes = DEFAULT_AUTO_RESUME_MINUTES;
   deviceData.user.autoResumeConfigured = 1;
+  deviceData.user.motorType = MOTOR_TYPE_SUBMERSIBLE ? MOTOR_TYPE_VAL_SUBMERSIBLE : MOTOR_TYPE_VAL_NORMAL;
+  deviceData.user.motorTypeConfigured = 1;
+}
+
+inline bool isSubmersibleMotor() {
+  return deviceData.user.motorType != MOTOR_TYPE_VAL_NORMAL;
+}
+
+inline const char* getMotorTypeString() {
+  return isSubmersibleMotor() ? "submersible" : "normal";
 }
 
 void saveEEPROM() {
@@ -375,6 +401,13 @@ void loadEEPROM() {
   } else if (deviceData.user.autoResumeMinutes > 1440) {
     deviceData.user.autoResumeMinutes = DEFAULT_AUTO_RESUME_MINUTES;
   }
+  if (deviceData.user.motorTypeConfigured != 1) {
+    deviceData.user.motorType = MOTOR_TYPE_SUBMERSIBLE ? MOTOR_TYPE_VAL_SUBMERSIBLE : MOTOR_TYPE_VAL_NORMAL;
+    deviceData.user.motorTypeConfigured = 1;
+    saveEEPROM();
+  } else if (deviceData.user.motorType > MOTOR_TYPE_VAL_NORMAL) {
+    deviceData.user.motorType = MOTOR_TYPE_VAL_SUBMERSIBLE;
+  }
 
   currentMode = (deviceData.runtime.lastMode == MODE_MANUAL) ? MODE_MANUAL : MODE_AUTO;
   if (currentMode == MODE_MANUAL && deviceData.user.autoResumeMinutes > 0) {
@@ -439,9 +472,9 @@ void updateStatusLED() {
   bool blinkAlt  = ((now / 250) % 2) == 0;  // 250ms alternating blink
   bool blinkSlow = ((now / 750) % 2) == 0;  // 750ms calm pump-running blink
 
-  // 1. Live visual cue while holding the hardware button
-  if (stableButtonState == LOW && !longPressHandled) {
-    unsigned long held = now - buttonPressedAt;
+  // 1. Live visual cue while holding the hardware button (read directly from ISR state)
+  if (isrButtonPressed && !isrLongResetConsumed) {
+    unsigned long held = now - isrButtonDownMs;
     if (held >= BUTTON_SMARTCONFIG_MS) {
       setLED(false, false, blinkFast);      // 5s-10s hold -> Fast Blue (SmartConfig on release)
       return;
@@ -509,7 +542,6 @@ void queueCloudLog(const String& message) {
 }
 
 void updateRelayPulses() {
-#if MOTOR_TYPE_SUBMERSIBLE
   if (startPulseActive && (millis() - pulseStartTime >= RELAY_PULSE_MS)) {
     digitalWrite(PIN_START_RELAY, RELAY_OFF);
     startPulseActive = false;
@@ -518,25 +550,24 @@ void updateRelayPulses() {
     digitalWrite(PIN_STOP_RELAY, RELAY_OFF);
     stopPulseActive = false;
   }
-#endif
 }
 
 void startPump(const char* sourceLog, bool allowDuringSensorFault) {
   if (pumpRunning) return;
   if (faultActive && !(allowDuringSensorFault && faultReason == "SENSOR")) return;
-#if MOTOR_TYPE_SUBMERSIBLE
-  digitalWrite(PIN_STOP_RELAY, RELAY_OFF);
-  digitalWrite(PIN_START_RELAY, RELAY_ON);
-  startPulseActive = true;
-  stopPulseActive = false;
-  pulseStartTime = millis();
-#else
-  // Normal Motor: IN1 relay stays energized (circuit closed) while motor is ON
-  digitalWrite(PIN_STOP_RELAY, RELAY_OFF);
-  digitalWrite(PIN_START_RELAY, RELAY_ON);
-  startPulseActive = false;
-  stopPulseActive = false;
-#endif
+  if (isSubmersibleMotor()) {
+    digitalWrite(PIN_STOP_RELAY, RELAY_OFF);
+    digitalWrite(PIN_START_RELAY, RELAY_ON);
+    startPulseActive = true;
+    stopPulseActive = false;
+    pulseStartTime = millis();
+  } else {
+    // Normal Motor: IN1 relay stays energized (circuit closed) while motor is ON
+    digitalWrite(PIN_STOP_RELAY, RELAY_OFF);
+    digitalWrite(PIN_START_RELAY, RELAY_ON);
+    startPulseActive = false;
+    stopPulseActive = false;
+  }
 
   pumpRunning = true;
   pumpStartEpochMs = millis();
@@ -559,19 +590,19 @@ void startPump(const char* sourceLog, bool allowDuringSensorFault) {
 
 void stopPump(const char* sourceLog) {
   if (!pumpRunning && !startPulseActive) return;
-#if MOTOR_TYPE_SUBMERSIBLE
-  digitalWrite(PIN_START_RELAY, RELAY_OFF);
-  digitalWrite(PIN_STOP_RELAY, RELAY_ON);
-  stopPulseActive = true;
-  startPulseActive = false;
-  pulseStartTime = millis();
-#else
-  // Normal Motor: IN1 relay de-energizes (circuit open) when motor is OFF
-  digitalWrite(PIN_START_RELAY, RELAY_OFF);
-  digitalWrite(PIN_STOP_RELAY, RELAY_OFF);
-  startPulseActive = false;
-  stopPulseActive = false;
-#endif
+  if (isSubmersibleMotor()) {
+    digitalWrite(PIN_START_RELAY, RELAY_OFF);
+    digitalWrite(PIN_STOP_RELAY, RELAY_ON);
+    stopPulseActive = true;
+    startPulseActive = false;
+    pulseStartTime = millis();
+  } else {
+    // Normal Motor: IN1 relay de-energizes (circuit open) when motor is OFF
+    digitalWrite(PIN_START_RELAY, RELAY_OFF);
+    digitalWrite(PIN_STOP_RELAY, RELAY_OFF);
+    startPulseActive = false;
+    stopPulseActive = false;
+  }
 
   if (pumpRunning) {
     unsigned long runSec = (millis() - pumpStartEpochMs) / 1000UL;
@@ -711,7 +742,16 @@ void updateDryRunProtection() {
     if (waterLevelPercent >= deviceData.user.pumpOffLevel) return;
 
     if ((millis() - dryRunWindowStartMs) / 1000UL >= deviceData.user.dryRunTimeoutSec) {
-      if (dryRunRetryCount == 0) {
+      if (waterLevelPercent > deviceData.user.pumpOnLevel) {
+        // Tank already has sufficient water above low-level threshold -> stop pump & skip auto-retry!
+        stopPump("Dry Run — Sufficient Water");
+        dryRunState = DR_IDLE;
+        dryRunRetryCount = 0;
+        dryRunCooldownRemainingSec = 0;
+        telemetryDirty = true;
+        Serial.println("[DRY RUN] Low rise stopped pump — tank already has sufficient water, skipping auto-retry.");
+        queueCloudLog("Dry run detected: pump stopped (sufficient water in tank — auto-retry skipped)");
+      } else if (dryRunRetryCount == 0) {
         dryRunRetryCount = 1;
         stopPump("Dry Run — Cooldown");
         dryRunState = DR_COOLDOWN;
@@ -735,17 +775,29 @@ void updateDryRunProtection() {
   }
 
   if (dryRunState == DR_COOLDOWN) {
+    // If water level recovered above low-level threshold during cooldown, cancel auto-retry immediately
+    if (waterLevelPercent > deviceData.user.pumpOnLevel) {
+      dryRunState = DR_IDLE;
+      dryRunRetryCount = 0;
+      dryRunCooldownRemainingSec = 0;
+      telemetryDirty = true;
+      Serial.println("[DRY RUN] Sufficient water detected during cooldown -> auto-retry cancelled.");
+      queueCloudLog("Dry run auto-retry skipped — sufficient water in tank");
+      return;
+    }
     unsigned long elapsed = (millis() - dryRunCooldownStartMs) / 1000UL;
     if (elapsed >= deviceData.user.dryRunRetryCooldownSec) {
       dryRunCooldownRemainingSec = 0;
-      if (waterLevelPercent < deviceData.user.pumpOffLevel) {
-        Serial.println("[DRY RUN] Cooldown elapsed -> executing single auto-retry.");
+      if (waterLevelPercent <= deviceData.user.pumpOnLevel) {
+        Serial.println("[DRY RUN] Cooldown elapsed & tank still low -> executing single auto-retry.");
         queueCloudLog("Dry run cooldown complete — starting automatic retry");
         startPump("Dry Run Auto-Retry");
       } else {
         dryRunState = DR_IDLE;
         dryRunRetryCount = 0;
         telemetryDirty = true;
+        Serial.println("[DRY RUN] Cooldown elapsed with sufficient water -> skipping auto-retry.");
+        queueCloudLog("Dry run auto-retry skipped — sufficient water in tank");
       }
     } else {
       dryRunCooldownRemainingSec = (int)(deviceData.user.dryRunRetryCooldownSec - elapsed);
@@ -966,54 +1018,114 @@ void updateSmartConfig() {
   connectHomeWiFi(false);
 }
 
-void updateButton() {
-  bool reading = digitalRead(PIN_BUTTON);
-  if (reading != lastButtonReading) { lastButtonChange = millis(); lastButtonReading = reading; }
-  if ((millis() - lastButtonChange) <= BUTTON_DEBOUNCE_MS) return;
+void IRAM_ATTR onButtonEdgeISR() {
+  unsigned long now = millis();
+  if (now - isrLastEdgeMs < BUTTON_DEBOUNCE_MS) return;
+  bool level = digitalRead(PIN_BUTTON);
+  if (level == LOW && !isrButtonPressed) {
+    isrLastEdgeMs = now;
+    isrButtonPressed = true;
+    isrButtonDownMs = now;
+    isrLongResetConsumed = false;
+  } else if (level == HIGH && isrButtonPressed) {
+    isrLastEdgeMs = now;
+    isrButtonPressed = false;
+    if (!isrLongResetConsumed) {
+      isrReleaseHoldMs = now - isrButtonDownMs;
+      isrHasReleaseEvent = true;
+    }
+  }
+}
 
-  if (reading != stableButtonState) {
-    stableButtonState = reading;
-    if (stableButtonState == LOW) {
-      buttonPressedAt = millis();
-      longPressHandled = false;
-    } else if (!longPressHandled) {
-      unsigned long held = millis() - buttonPressedAt;
-      if (held >= BUTTON_SMARTCONFIG_MS) {
-        // Hold 5s-10s + release -> SmartConfig Wi-Fi pairing
-        startSmartConfigMode();
-      } else if (held >= BUTTON_MODE_TOGGLE_MS) {
-        // Hold 2s-5s + release -> Toggle Auto / Manual mode
-        setSystemMode((currentMode == MODE_AUTO) ? MODE_MANUAL : MODE_AUTO, "Hardware Button");
-        queueCloudLog("Mode switched to " + String(currentMode == MODE_AUTO ? "AUTO" : "MANUAL") + " (Hardware Button)");
-        if (currentMode == MODE_AUTO) triggerLedFeedback(false, true, false, 900);  // 2x Green flash
-        else triggerLedFeedback(false, true, true, 900);                            // 2x Cyan flash
+void onRealtimeTicker() {
+  updateRelayPulses();
+  updateStatusLED();
+}
+
+void handleButtonReleaseAction(unsigned long held) {
+  if (held >= BUTTON_SMARTCONFIG_MS) {
+    // Hold 5s-10s + release -> SmartConfig Wi-Fi pairing
+    startSmartConfigMode();
+  } else if (held >= BUTTON_MODE_TOGGLE_MS) {
+    // Hold 2s-5s + release -> Toggle Auto / Manual mode
+    setSystemMode((currentMode == MODE_AUTO) ? MODE_MANUAL : MODE_AUTO, "Hardware Button");
+    queueCloudLog("Mode switched to " + String(currentMode == MODE_AUTO ? "AUTO" : "MANUAL") + " (Hardware Button)");
+    if (currentMode == MODE_AUTO) triggerLedFeedback(false, true, false, 900);  // 2x Green flash
+    else triggerLedFeedback(false, true, true, 900);                            // 2x Cyan flash
+  } else {
+    // Short press (<2s) -> Cancel SmartConfig OR Manual Override during Sensor Fault OR Clear Fault/Cooldown OR Toggle Pump ON/OFF
+    if (smartConfigActive) {
+      stopSmartConfigMode("Cancelled by Button");
+    } else if (faultActive && faultReason == "SENSOR") {
+      // Even during Sensor Fault, allow direct push-button ON/OFF while warning LED stays active
+      if (pumpRunning) {
+        stopPump("Hardware Button (Sensor Fault)");
+        if (currentMode == MODE_AUTO) { manualOverride = false; overrideActive = true; }
       } else {
-        // Short press (<2s) -> Cancel SmartConfig OR Manual Override during Sensor Fault OR Clear Fault/Cooldown OR Toggle Pump ON/OFF
-        if (smartConfigActive) {
-          stopSmartConfigMode("Cancelled by Button");
-        } else if (faultActive && faultReason == "SENSOR") {
-          // Even during Sensor Fault, allow direct push-button ON/OFF while warning LED stays active
-          if (pumpRunning) {
-            stopPump("Hardware Button (Sensor Fault)");
-            if (currentMode == MODE_AUTO) { manualOverride = false; overrideActive = true; }
-          } else {
-            startPump("Hardware Button (Sensor Fault)", true);
-            if (currentMode == MODE_AUTO) { manualOverride = true; overrideActive = true; }
-          }
-        } else if (faultActive || dryRunState == DR_COOLDOWN) {
-          clearSystemFault("Hardware Button");
-        } else if (pumpRunning) {
-          stopPump("Hardware Button");
-          if (currentMode == MODE_AUTO) { manualOverride = false; overrideActive = true; }
-        } else {
-          startPump("Hardware Button");
-          if (currentMode == MODE_AUTO) { manualOverride = true; overrideActive = true; }
-        }
+        startPump("Hardware Button (Sensor Fault)", true);
+        if (currentMode == MODE_AUTO) { manualOverride = true; overrideActive = true; }
+      }
+    } else if (faultActive || dryRunState == DR_COOLDOWN) {
+      clearSystemFault("Hardware Button");
+    } else if (pumpRunning) {
+      stopPump("Hardware Button");
+      if (currentMode == MODE_AUTO) { manualOverride = false; overrideActive = true; }
+    } else {
+      startPump("Hardware Button");
+      if (currentMode == MODE_AUTO) { manualOverride = true; overrideActive = true; }
+    }
+  }
+}
+
+void updateButton() {
+  unsigned long now = millis();
+  bool pinLevel = digitalRead(PIN_BUTTON);
+
+  // EMI / fast-bounce reconciliation: if a release happened inside the 35ms ISR debounce mask, recover it cleanly
+  if (isrButtonPressed && pinLevel == HIGH && (now - isrLastEdgeMs >= BUTTON_DEBOUNCE_MS)) {
+    unsigned long held = 0;
+    bool validTap = false;
+    noInterrupts();
+    if (isrButtonPressed && digitalRead(PIN_BUTTON) == HIGH) {
+      isrButtonPressed = false;
+      isrLastEdgeMs = now;
+      if (!isrLongResetConsumed) {
+        held = now - isrButtonDownMs;
+        if (held >= 25) validTap = true; // Ignore <25ms EMI spikes
       }
     }
-  } else if (stableButtonState == LOW && !longPressHandled && (millis() - buttonPressedAt >= BUTTON_WIFI_RESET_MS)) {
-    // Hold >=10s -> Clear saved Home Wi-Fi & immediately launch Offline AP (192.168.4.1)
-    longPressHandled = true;
+    interrupts();
+    if (validTap) handleButtonReleaseAction(held);
+  } else if (!isrButtonPressed && pinLevel == LOW && (now - isrLastEdgeMs >= BUTTON_DEBOUNCE_MS)) {
+    noInterrupts();
+    if (!isrButtonPressed && digitalRead(PIN_BUTTON) == LOW) {
+      isrButtonPressed = true;
+      isrButtonDownMs = now;
+      isrLastEdgeMs = now;
+      isrLongResetConsumed = false;
+    }
+    interrupts();
+  }
+
+  // Consume completed hardware-captured press/release event immediately
+  bool hasEvent = false;
+  unsigned long heldMs = 0;
+  noInterrupts();
+  if (isrHasReleaseEvent) {
+    hasEvent = true;
+    heldMs = isrReleaseHoldMs;
+    isrHasReleaseEvent = false;
+  }
+  interrupts();
+
+  if (hasEvent) {
+    handleButtonReleaseAction(heldMs);
+    return;
+  }
+
+  // Hold >=10s -> Clear saved Home Wi-Fi & immediately launch Offline AP (192.168.4.1)
+  if (isrButtonPressed && !isrLongResetConsumed && (now - isrButtonDownMs >= BUTTON_WIFI_RESET_MS)) {
+    isrLongResetConsumed = true;
     Serial.println("[BTN] 10s Hold -> Clearing saved Wi-Fi & launching Offline AP...");
     if (smartConfigActive) { WiFi.stopSmartConfig(); smartConfigActive = false; }
     deviceData.wifi.staSsid[0] = '\0';
@@ -1064,9 +1176,9 @@ void initFirebaseIfNeeded() {
   }
 
   // CRITICAL: Set BearSSL buffers & timeouts BEFORE Firebase.begin() to prevent
-  // `mConnectBasicClient` TLS failures and heap exhaustion on ESP8266!
+  // `mConnectBasicClient` TLS failures, HTTP -6 payload read timeouts, and heap exhaustion on ESP8266!
   fbData.setBSSLBufferSize(4096, 1024);
-  fbData.setResponseSize(2048);
+  fbData.setResponseSize(4096);
 
   fbConfig.database_url = FIREBASE_HOST;
   fbConfig.signer.tokens.legacy_token = FIREBASE_AUTH;
@@ -1079,13 +1191,17 @@ void initFirebaseIfNeeded() {
 
   firebaseInitialized = true;
   firebaseBootSynced = false;
+  fbBootSyncStep = 0;
+  fbPollStep = 0;
+  fbBgPollStep = 0;
+  remoteWifiScanState = RSCAN_IDLE;
   deviceClaimed = false;
   claimStatusChecked = false;
   unclaimedRegistered = false;
   hasPushedInitialTelemetry = false;
   lastClaimCheckTime = 0;
-  lastFastMotorPollTime = 0;
-  lastCommandPollTime = 0;
+  lastOwnerVerifyTime = 0;
+  lastFbPollTickTime = 0;
   fbBackoffUntilMs = 0;
   Serial.printf("[FB] Initialized (Free heap: %u bytes). Checking claim status...\n", ESP.getFreeHeap());
 }
@@ -1171,9 +1287,10 @@ void updateWiFiConnectivity() {
       // Immediately clear backoff & force fresh cloud sync upon reconnect
       fbBackoffUntilMs = 0;
       firebaseBootSynced = false;
+      fbBootSyncStep = 0;
+      remoteWifiScanState = RSCAN_IDLE;
       telemetryDirty = true;
-      lastFastMotorPollTime = 0;
-      lastCommandPollTime = 0;
+      lastFbPollTickTime = 0;
       initFirebaseIfNeeded();
     } else {
       if (apFallbackActive) stopFallbackAP();
@@ -1185,6 +1302,7 @@ void updateWiFiConnectivity() {
   // Handle transition from online -> offline
   if (wasWiFiConnected) {
     wasWiFiConnected = false;
+    remoteWifiScanState = RSCAN_IDLE;
     staDisconnectedSince = now;
     staConnectWaitUntilMs = 0;
     staScanMissCount = 0;
@@ -1288,32 +1406,47 @@ void setOtaState(bool enable) {
 }
 
 // ==========================================================
-// FIREBASE SYNC (UNCLAIMED GATE + DELTA TELEMETRY + 1-GET POLL)
+// FIREBASE SYNC (ZERO-BLOCKING 1-OP-PER-TICK TINY-LEAF ENGINE)
 // ==========================================================
 
-void handleFirebaseFailure(const char* op) {
-  lastFirebaseError = fbData.errorReason();
-  Serial.printf("[FB][ERR] %s failed (HTTP %d): %s\n", op, fbData.httpCode(), lastFirebaseError.c_str());
-  fbBackoffUntilMs = millis() + FB_ERROR_BACKOFF_MS;
+bool isFirebasePathMissing() {
+  int code = fbData.httpCode();
+  if (code == -103 || code == 200 || fbData.dataType() == "null") return true;
+  String err = fbData.errorReason();
+  if (err.equalsIgnoreCase("path not exist") || err.indexOf("mismatch") >= 0) return true;
+  return false;
 }
 
-void flushPendingCloudLog() {
-  if (!deviceClaimed || pendingLogMessage.length() == 0) return;
+void handleFirebaseFailure(const char* op) {
+  int code = fbData.httpCode();
+  lastFirebaseError = fbData.errorReason();
+  Serial.printf("[FB][ERR] %s failed (HTTP %d): %s\n", op, code, lastFirebaseError.c_str());
+  fbData.clear();
+  unsigned long backoffMs = (code == -6 || code == -4 || code == -3) ? FB_TRANSIENT_BACKOFF_MS : FB_ERROR_BACKOFF_MS;
+  fbBackoffUntilMs = millis() + backoffMs;
+}
+
+bool flushPendingCloudLog() {
+  if (!deviceClaimed || pendingLogMessage.length() == 0) return false;
   String msg = pendingLogMessage;
   pendingLogMessage = "";
 
-  String logsPath = deviceBasePath + "/logs";
-  int slot = 1;
-  if (Firebase.getInt(fbData, logsPath + "/next_log_slot")) {
-    slot = fbData.intData();
-    if (slot < 1 || slot > 10) slot = 1;
+  int slot = (cachedNextLogSlot >= 1 && cachedNextLogSlot <= 10) ? cachedNextLogSlot : 1;
+  int nextSlot = (slot % 10) + 1;
+
+  FirebaseJson patch;
+  String slotKey = "log_" + String(slot);
+  patch.set(slotKey + "/timestamp", getFormattedTimestamp());
+  patch.set(slotKey + "/message", msg);
+  patch.set("next_log_slot", nextSlot);
+
+  if (Firebase.updateNode(fbData, deviceBasePath + "/logs", patch)) {
+    cachedNextLogSlot = nextSlot;
+    lastFirebaseError = "";
+  } else {
+    handleFirebaseFailure("cloudLog");
   }
-  FirebaseJson entry;
-  entry.set("timestamp", getFormattedTimestamp());
-  entry.set("message", msg);
-  if (Firebase.setJSON(fbData, logsPath + "/log_" + String(slot), entry)) {
-    Firebase.setInt(fbData, logsPath + "/next_log_slot", (slot % 10) + 1);
-  }
+  return true;
 }
 
 void registerUnclaimedDeviceOnce() {
@@ -1337,6 +1470,7 @@ void registerUnclaimedDeviceOnce() {
   info.set("config/dryRunTimeoutSec", (int)deviceData.user.dryRunTimeoutSec);
   info.set("config/dryRunMinRisePct", (int)deviceData.user.dryRunMinRisePct);
   info.set("config/dryRunRetryCooldownSec", (int)deviceData.user.dryRunRetryCooldownSec);
+  info.set("config/motorType", String(getMotorTypeString()));
 
   if (Firebase.updateNode(fbData, unclaimedPath, info)) {
     unclaimedRegistered = true;
@@ -1348,9 +1482,9 @@ void registerUnclaimedDeviceOnce() {
   }
 }
 
-void pollUnclaimedPing() {
-  if (deviceClaimed || !unclaimedRegistered) return;
-  if (millis() - lastUnclaimedPingPollTime < FB_UNCLAIMED_PING_POLL_MS) return;
+bool pollUnclaimedPing() {
+  if (deviceClaimed || !unclaimedRegistered) return false;
+  if (millis() - lastUnclaimedPingPollTime < FB_UNCLAIMED_PING_POLL_MS) return false;
   lastUnclaimedPingPollTime = millis();
 
   if (Firebase.getString(fbData, unclaimedPath + "/connectionTest")) {
@@ -1360,14 +1494,15 @@ void pollUnclaimedPing() {
         Serial.println("[CLAIM] Unclaimed PING -> PONG (ready for direct onboarding)");
       }
     }
-  } else if (fbData.httpCode() != -103 && !fbData.errorReason().equalsIgnoreCase("path not exist")) {
+  } else if (!isFirebasePathMissing()) {
     handleFirebaseFailure("unclaimedPing");
   }
+  return true;
 }
 
-void checkDeviceClaimStatus() {
-  if (deviceClaimed) return;
-  if (claimStatusChecked && (millis() - lastClaimCheckTime < FB_CLAIM_CHECK_INTERVAL_MS)) return;
+bool checkDeviceClaimStatus() {
+  if (deviceClaimed) return false;
+  if (claimStatusChecked && (millis() - lastClaimCheckTime < FB_CLAIM_CHECK_INTERVAL_MS)) return false;
   lastClaimCheckTime = millis();
 
   if (Firebase.get(fbData, deviceBasePath + "/ownerUid")) {
@@ -1376,22 +1511,22 @@ void checkDeviceClaimStatus() {
       deviceClaimed = true;
       claimStatusChecked = true;
       firebaseBootSynced = false;
+      fbBootSyncStep = 0;
       hasPushedInitialTelemetry = false;
+      lastOwnerVerifyTime = millis();
       Serial.println("[CLAIM] Owner verified (" + fbData.stringData() + ") -> cloud sync active!");
     } else {
       deviceClaimed = false;
       claimStatusChecked = true;
-      if (!unclaimedRegistered) registerUnclaimedDeviceOnce();
     }
-  } else if (fbData.httpCode() == -103 || fbData.errorReason().equalsIgnoreCase("path not exist")) {
-    // FirebaseESP8266 returns HTTP -103 ("path not exist") when /devices/<serial>/ownerUid is null -> unclaimed!
+  } else if (isFirebasePathMissing()) {
     lastFirebaseError = "";
     deviceClaimed = false;
     claimStatusChecked = true;
-    if (!unclaimedRegistered) registerUnclaimedDeviceOnce();
   } else {
     handleFirebaseFailure("claimCheck");
   }
+  return true;
 }
 
 bool applyConfigFromJson(FirebaseJson& json, const String& prefix) {
@@ -1452,6 +1587,25 @@ bool applyConfigFromJson(FirebaseJson& json, const String& prefix) {
     }
     changed = true;
   }
+  if (json.get(res, prefix + "motorType") && res.success) {
+    String mt = res.to<String>();
+    mt.toLowerCase();
+    uint8_t newType = (mt == "normal") ? MOTOR_TYPE_VAL_NORMAL : MOTOR_TYPE_VAL_SUBMERSIBLE;
+    if (newType != deviceData.user.motorType || deviceData.user.motorTypeConfigured != 1) {
+      // Safety: Stop pump cleanly using OLD relay mode before switching motor type!
+      if (pumpRunning || startPulseActive) {
+        stopPump("Motor Type Switched");
+      }
+      if (!stopPulseActive) {
+        digitalWrite(PIN_START_RELAY, RELAY_OFF);
+        digitalWrite(PIN_STOP_RELAY, RELAY_OFF);
+      }
+      deviceData.user.motorType = newType;
+      deviceData.user.motorTypeConfigured = 1;
+      Serial.println("[CFG] Motor unit switched -> " + String(isSubmersibleMotor() ? "SUBMERSIBLE (Dual-Relay Pulse)" : "NORMAL MOTOR (IN1 Direct Latch)"));
+      changed = true;
+    }
+  }
   if (changed) saveEEPROM();
   return changed;
 }
@@ -1469,6 +1623,7 @@ void pushLocalConfigToFirebase() {
   cfg.set("dryRunMinRisePct", (int)deviceData.user.dryRunMinRisePct);
   cfg.set("dryRunRetryCooldownSec", (int)deviceData.user.dryRunRetryCooldownSec);
   cfg.set("autoResumeMinutes", (int)deviceData.user.autoResumeMinutes);
+  cfg.set("motorType", String(getMotorTypeString()));
   if (Firebase.updateNode(fbData, deviceBasePath + "/config", cfg)) {
     localConfigDirty = false;
     Serial.println("[FB] Synced local Web UI config to Firebase.");
@@ -1477,43 +1632,78 @@ void pushLocalConfigToFirebase() {
   }
 }
 
-void syncClaimedDeviceOnConnect() {
-  if (!deviceClaimed || firebaseBootSynced) return;
+// Non-blocking 4-step boot sync (1 tiny Firebase op per loop tick)
+bool stepClaimedBootSync() {
+  if (!deviceClaimed || firebaseBootSynced) return false;
 
-  if (Firebase.getJSON(fbData, deviceBasePath + "/config")) {
-    FirebaseJson& cfgJson = fbData.jsonObject();
-    if (applyConfigFromJson(cfgJson, "")) {
-      Serial.println("[FB] Pulled cloud calibration & Dry Run config.");
+  if (fbBootSyncStep == 0) {
+    if (Firebase.getJSON(fbData, deviceBasePath + "/config")) {
+      FirebaseJson& cfgJson = fbData.jsonObject();
+      if (applyConfigFromJson(cfgJson, "")) {
+        Serial.println("[FB] Pulled cloud calibration & Dry Run config.");
+      }
+      fbData.clear();
+      fbBootSyncStep = 1;
+    } else if (isFirebasePathMissing()) {
+      fbData.clear();
+      fbBootSyncStep = 1;
+    } else {
+      handleFirebaseFailure("bootConfig");
     }
+    return true;
   }
 
-  if (Firebase.getJSON(fbData, deviceBasePath + "/schedules")) {
-    FirebaseJson& schedJson = fbData.jsonObject();
-    FirebaseJsonData sres;
-    bool schedUpdated = false;
-    for (int i = 0; i < FLOSYNC_MAX_SCHEDULES; i++) {
-      String sp = "s" + String(i) + "/";
-      if (schedJson.get(sres, sp + "enabled") && sres.success) {
-        scheduleTable.slots[i].enabled = sres.to<bool>() ? 1 : 0;
-        if (schedJson.get(sres, sp + "daysMask") && sres.success)
-          scheduleTable.slots[i].daysMask = (uint8_t)constrain(sres.to<int>(), 0, 127);
-        if (schedJson.get(sres, sp + "startHour") && sres.success)
-          scheduleTable.slots[i].startHour = (uint8_t)constrain(sres.to<int>(), 0, 23);
-        if (schedJson.get(sres, sp + "startMin") && sres.success)
-          scheduleTable.slots[i].startMin = (uint8_t)constrain(sres.to<int>(), 0, 59);
-        if (schedJson.get(sres, sp + "stopMode") && sres.success)
-          scheduleTable.slots[i].stopMode = (sres.to<String>() == "TIME") ? SCHED_STOP_TIME : SCHED_STOP_SENSOR;
-        if (schedJson.get(sres, sp + "endHour") && sres.success)
-          scheduleTable.slots[i].endHour = (uint8_t)constrain(sres.to<int>(), 0, 23);
-        if (schedJson.get(sres, sp + "endMin") && sres.success)
-          scheduleTable.slots[i].endMin = (uint8_t)constrain(sres.to<int>(), 0, 59);
-        schedUpdated = true;
+  if (fbBootSyncStep == 1) {
+    if (Firebase.getJSON(fbData, deviceBasePath + "/schedules")) {
+      FirebaseJson& schedJson = fbData.jsonObject();
+      FirebaseJsonData sres;
+      bool schedUpdated = false;
+      for (int i = 0; i < FLOSYNC_MAX_SCHEDULES; i++) {
+        String sp = "s" + String(i) + "/";
+        if (schedJson.get(sres, sp + "enabled") && sres.success) {
+          scheduleTable.slots[i].enabled = sres.to<bool>() ? 1 : 0;
+          if (schedJson.get(sres, sp + "daysMask") && sres.success)
+            scheduleTable.slots[i].daysMask = (uint8_t)constrain(sres.to<int>(), 0, 127);
+          if (schedJson.get(sres, sp + "startHour") && sres.success)
+            scheduleTable.slots[i].startHour = (uint8_t)constrain(sres.to<int>(), 0, 23);
+          if (schedJson.get(sres, sp + "startMin") && sres.success)
+            scheduleTable.slots[i].startMin = (uint8_t)constrain(sres.to<int>(), 0, 59);
+          if (schedJson.get(sres, sp + "stopMode") && sres.success)
+            scheduleTable.slots[i].stopMode = (sres.to<String>() == "TIME") ? SCHED_STOP_TIME : SCHED_STOP_SENSOR;
+          if (schedJson.get(sres, sp + "endHour") && sres.success)
+            scheduleTable.slots[i].endHour = (uint8_t)constrain(sres.to<int>(), 0, 23);
+          if (schedJson.get(sres, sp + "endMin") && sres.success)
+            scheduleTable.slots[i].endMin = (uint8_t)constrain(sres.to<int>(), 0, 59);
+          schedUpdated = true;
+        }
       }
+      fbData.clear();
+      if (schedUpdated) {
+        saveSchedulesEEPROM();
+        Serial.println("[SCHED] Synced weekly schedules from Firebase to EEPROM.");
+      }
+      fbBootSyncStep = 2;
+    } else if (isFirebasePathMissing()) {
+      fbData.clear();
+      fbBootSyncStep = 2;
+    } else {
+      handleFirebaseFailure("bootSchedules");
     }
-    if (schedUpdated) {
-      saveSchedulesEEPROM();
-      Serial.println("[SCHED] Synced weekly schedules from Firebase to EEPROM.");
+    return true;
+  }
+
+  if (fbBootSyncStep == 2) {
+    if (Firebase.getInt(fbData, deviceBasePath + "/logs/next_log_slot")) {
+      int s = fbData.intData();
+      cachedNextLogSlot = (s >= 1 && s <= 10) ? s : 1;
+      fbBootSyncStep = 3;
+    } else if (isFirebasePathMissing()) {
+      cachedNextLogSlot = 1;
+      fbBootSyncStep = 3;
+    } else {
+      handleFirebaseFailure("bootLogSlot");
     }
+    return true;
   }
 
   FirebaseJson meta;
@@ -1524,6 +1714,7 @@ void syncClaimedDeviceOnConnect() {
   meta.set("WiFi/ssid", String(WiFi.SSID()));
   meta.set("deviceStatus", "online");
   meta.set("config/autoResumeMinutes", (int)deviceData.user.autoResumeMinutes);
+  meta.set("config/motorType", String(getMotorTypeString()));
   meta.set("ota/trigger", false);
   if (bootOtaResultStatus.length() > 0) {
     meta.set("ota/status", bootOtaResultStatus);
@@ -1533,6 +1724,7 @@ void syncClaimedDeviceOnConnect() {
 
   if (Firebase.updateNode(fbData, deviceBasePath, meta)) {
     firebaseBootSynced = true;
+    fbBootSyncStep = 4;
     lastFirebaseError = "";
     Serial.println("[FB] Claimed Hub metadata synced.");
     if (bootOtaResultStatus.length() > 0) {
@@ -1542,11 +1734,12 @@ void syncClaimedDeviceOnConnect() {
   } else {
     handleFirebaseFailure("syncMetadata");
   }
+  return true;
 }
 
-void pushTelemetryToFirebase() {
-  if (!deviceClaimed) return;
-  if (!telemetryDirty && hasPushedInitialTelemetry && (millis() - lastTelemetryCheckTime < FB_TELEMETRY_CHECK_MS)) return;
+bool pushTelemetryToFirebase() {
+  if (!deviceClaimed) return false;
+  if (!telemetryDirty && hasPushedInitialTelemetry && (millis() - lastTelemetryCheckTime < FB_TELEMETRY_CHECK_MS)) return false;
   lastTelemetryCheckTime = millis();
   telemetryDirty = false;
 
@@ -1598,7 +1791,7 @@ void pushTelemetryToFirebase() {
     }
   }
 
-  if (!hasChanges) return;
+  if (!hasChanges) return false;
 
   if (Firebase.updateNode(fbData, deviceBasePath, delta)) {
     lastFirebaseError = "";
@@ -1620,6 +1813,7 @@ void pushTelemetryToFirebase() {
   } else {
     handleFirebaseFailure("pushTelemetry");
   }
+  return true;
 }
 
 // ==========================================================
@@ -1848,219 +2042,385 @@ void runPendingCleanBootOta() {
   Serial.println("[OTA-BOOT] Continuing normal boot with existing firmware intact.");
 }
 
-// Fast 4-byte keep-alive motor poll (~250-450ms App -> Relay response, zero extra TLS RAM!)
-void pollFastMotorCommand() {
-  if (millis() - lastFastMotorPollTime < FB_FAST_MOTOR_POLL_MS) return;
-  lastFastMotorPollTime = millis();
+// ==========================================================
+// TINY-LEAF REAL-TIME COMMAND POLLERS (NEVER READS ROOT NODE!)
+// ==========================================================
+// Why? /devices/<serial> grows unboundedly with analytics_sessions, logs, and Network.
+// Reading only 5-70 byte leaves over the persistent BearSSL keep-alive socket eliminates
+// HTTP -6 payload read timeouts permanently while delivering <0.5s PING/PONG & motor sync.
 
+void pollLeafMotState() {
   if (!Firebase.getBool(fbData, deviceBasePath + "/motState")) {
-    if (fbData.httpCode() == -103 || fbData.errorReason().equalsIgnoreCase("path not exist")) {
-      Serial.println("[CLAIM] Device removed from /devices -> returning to Local-Only mode.");
-      deviceClaimed = false;
-      claimStatusChecked = false;
-      unclaimedRegistered = false;
-      firebaseBootSynced = false;
-      hasPushedInitialTelemetry = false;
-      lastFirebaseError = "";
-      return;
-    }
-    handleFirebaseFailure("pollMotor");
+    if (!isFirebasePathMissing()) handleFirebaseFailure("motState");
     return;
   }
-
   lastFirebaseError = "";
   bool desiredMotor = fbData.boolData();
   if (desiredMotor != lastPushedPumpRunning) {
-    if (desiredMotor && !pumpRunning && !faultActive) {
-      startPump("App Command");
-      if (currentMode == MODE_AUTO) { manualOverride = true; overrideActive = true; }
-      lastPushedPumpRunning = true;
+    if (desiredMotor && !pumpRunning) {
+      if (!faultActive) {
+        startPump("App Command");
+        if (currentMode == MODE_AUTO) { manualOverride = true; overrideActive = true; }
+        lastPushedPumpRunning = true;
+      } else {
+        // Blocked by active fault -> snap App switch back to OFF immediately
+        Firebase.setBool(fbData, deviceBasePath + "/motState", false);
+        lastPushedPumpRunning = false;
+      }
     } else if (!desiredMotor && pumpRunning) {
       stopPump("App Command");
       if (currentMode == MODE_AUTO) { manualOverride = false; overrideActive = true; }
       lastPushedPumpRunning = false;
+    } else {
+      lastPushedPumpRunning = pumpRunning;
     }
   }
 }
 
-// Single-GET JSON command poller for mode, fault clear, calibration, OTA & remote Wi-Fi
-void pollCommandsFromFirebase() {
-  if (millis() - lastCommandPollTime < FB_COMMAND_POLL_MS) return;
-  lastCommandPollTime = millis();
-
-  if (!Firebase.getJSON(fbData, deviceBasePath)) {
-    if (fbData.httpCode() == -103 || fbData.errorReason().equalsIgnoreCase("path not exist")) {
-      Serial.println("[CLAIM] Device removed from /devices -> returning to Local-Only mode.");
-      deviceClaimed = false;
-      claimStatusChecked = false;
-      unclaimedRegistered = false;
-      firebaseBootSynced = false;
-      hasPushedInitialTelemetry = false;
-      lastFirebaseError = "";
-      return;
-    }
-    handleFirebaseFailure("pollCommands");
+void pollLeafConnectionTest() {
+  if (!Firebase.getString(fbData, deviceBasePath + "/connectionTest")) {
+    if (!isFirebasePathMissing()) handleFirebaseFailure("ping");
     return;
   }
   lastFirebaseError = "";
-
-  FirebaseJson& json = fbData.jsonObject();
-  FirebaseJsonData res;
-
-  // 1. Ping-Pong health check
-  if (json.get(res, "connectionTest") && res.success && res.to<String>() == "PING") {
-    Firebase.setString(fbData, deviceBasePath + "/connectionTest", "PONG");
+  if (fbData.stringData() == "PING") {
+    if (!Firebase.setString(fbData, deviceBasePath + "/connectionTest", "PONG")) {
+      handleFirebaseFailure("pong");
+    }
   }
+}
 
-  // 2. Clear Fault command
-  if (json.get(res, "clearFault") && res.success && res.to<bool>()) {
-    clearSystemFault("Android App");
-    Firebase.setBool(fbData, deviceBasePath + "/clearFault", false);
+void pollLeafMode() {
+  if (!Firebase.getString(fbData, deviceBasePath + "/mode")) {
+    if (!isFirebasePathMissing()) handleFirebaseFailure("mode");
+    return;
   }
-
-  // 3. Mode command (only apply if cloud differs from last pushed local state)
-  if (json.get(res, "mode") && res.success) {
-    SystemMode desired = (res.to<String>() == "auto") ? MODE_AUTO : MODE_MANUAL;
+  lastFirebaseError = "";
+  String m = fbData.stringData();
+  if (m == "auto" || m == "manual") {
+    SystemMode desired = (m == "auto") ? MODE_AUTO : MODE_MANUAL;
     if ((uint8_t)desired != lastPushedMode && desired != currentMode) {
       setSystemMode(desired, "Android App", true);
     }
   }
+}
 
-  // 4. Motor command fallback sync
-  if (json.get(res, "motState") && res.success) {
-    bool desiredMotor = res.to<bool>();
-    if (desiredMotor != lastPushedPumpRunning) {
-      if (desiredMotor && !pumpRunning && !faultActive) {
-        startPump("App Command");
-        if (currentMode == MODE_AUTO) { manualOverride = true; overrideActive = true; }
-        lastPushedPumpRunning = true;
-      } else if (!desiredMotor && pumpRunning) {
-        stopPump("App Command");
-        if (currentMode == MODE_AUTO) { manualOverride = false; overrideActive = true; }
-        lastPushedPumpRunning = false;
-      }
-    }
-  }
-
-  // 5. Calibration & Dry Run Config handshake
-  if (json.get(res, "config/update") && res.success && res.to<String>() == "save") {
-    Serial.println("[FB] Applying calibration & Dry Run config from App...");
-    applyConfigFromJson(json, "config/");
-    Firebase.setString(fbData, deviceBasePath + "/config/update", "saved");
-    queueCloudLog("Calibration & Dry Run settings synced to Hub EEPROM");
-  }
-
-  // 6. Arduino OTA toggle
-  if (json.get(res, "otaEnabled") && res.success) {
-    setOtaState(res.to<bool>());
-  }
-
-  // 7. Remote Wi-Fi scan
-  if (json.get(res, "refresh") && res.success && res.to<String>() == "Refreshing") {
-    Firebase.setString(fbData, deviceBasePath + "/refresh", "Scanning");
-    int n = min((int)WiFi.scanNetworks(), 15);
-    FirebaseJson netJson;
-    for (int i = 0; i < n; i++) netJson.set(String(i), WiFi.SSID(i));
-    Firebase.setJSON(fbData, deviceBasePath + "/Network", netJson);
-    Firebase.setString(fbData, deviceBasePath + "/refresh", "Idle");
-  }
-
-  // 8. Remote Wi-Fi update
-  if (json.get(res, "WiFi/ssid") && res.success) {
-    String cloudSsid = res.to<String>();
-    if (cloudSsid.length() > 0 && cloudSsid != String(deviceData.wifi.staSsid)) {
-      String cloudPass = (json.get(res, "WiFi/password") && res.success) ? res.to<String>() : "";
-      cloudSsid.toCharArray(deviceData.wifi.staSsid, sizeof(deviceData.wifi.staSsid));
-      cloudPass.toCharArray(deviceData.wifi.staPassword, sizeof(deviceData.wifi.staPassword));
-      saveEEPROM();
-      connectHomeWiFi(false);
-    }
-  }
-
-  // 9. Remote Hub Reboot
-  if (json.get(res, "reset") && res.success && res.to<String>() == "True") {
-    Firebase.setString(fbData, deviceBasePath + "/reset", "False");
-    saveEEPROM();
-    delay(300);
-    ESP.restart();
-  }
-
-  // 10. Safe Internet URL OTA Update (HTTP / HTTPS .bin triggered from Android App)
-  if (json.get(res, "ota/trigger") && res.success && res.to<bool>()) {
-    String otaUrl = "";
-    if (json.get(res, "ota/url") && res.success) {
-      otaUrl = res.to<String>();
-    }
-    performHttpOtaUpdate(otaUrl);
+void pollLeafTimerCommand() {
+  if (!Firebase.getString(fbData, deviceBasePath + "/timer/command")) {
+    if (!isFirebasePathMissing()) handleFirebaseFailure("timerCmd");
     return;
   }
+  lastFirebaseError = "";
+  String cmd = fbData.stringData();
+  if (cmd == "START") {
+    int durMin = 15;
+    bool respectCut = true;
+    if (Firebase.getJSON(fbData, deviceBasePath + "/timer")) {
+      FirebaseJson& tJson = fbData.jsonObject();
+      FirebaseJsonData tres;
+      if (tJson.get(tres, "durationMin") && tres.success) durMin = tres.to<int>();
+      if (tJson.get(tres, "respectSensorCut") && tres.success) respectCut = tres.to<bool>();
+      fbData.clear();
+    }
+    Firebase.setString(fbData, deviceBasePath + "/timer/command", "IDLE");
+    startRunTimer(durMin, respectCut, "App Countdown Timer");
+  } else if (cmd == "CANCEL") {
+    Firebase.setString(fbData, deviceBasePath + "/timer/command", "IDLE");
+    cancelRunTimer("App Timer Cancelled");
+  }
+}
 
-  // 11. Countdown Run Timer command (START / CANCEL)
-  if (json.get(res, "timer/command") && res.success) {
-    String cmd = res.to<String>();
-    if (cmd == "START") {
-      int durMin = 15;
-      bool respectCut = true;
-      if (json.get(res, "timer/durationMin") && res.success) durMin = res.to<int>();
-      if (json.get(res, "timer/respectSensorCut") && res.success) respectCut = res.to<bool>();
-      Firebase.setString(fbData, deviceBasePath + "/timer/command", "IDLE");
-      startRunTimer(durMin, respectCut, "App Countdown Timer");
-      return;
-    } else if (cmd == "CANCEL") {
-      Firebase.setString(fbData, deviceBasePath + "/timer/command", "IDLE");
-      cancelRunTimer("App Timer Cancelled");
-      return;
+void pollLeafClearFault() {
+  if (!Firebase.getBool(fbData, deviceBasePath + "/clearFault")) {
+    if (!isFirebasePathMissing()) handleFirebaseFailure("clearFault");
+    return;
+  }
+  lastFirebaseError = "";
+  if (fbData.boolData()) {
+    clearSystemFault("Android App");
+    Firebase.setBool(fbData, deviceBasePath + "/clearFault", false);
+  }
+}
+
+void pollLeafConfigUpdate() {
+  if (!Firebase.getString(fbData, deviceBasePath + "/config/update")) {
+    if (!isFirebasePathMissing()) handleFirebaseFailure("cfgFlag");
+    return;
+  }
+  lastFirebaseError = "";
+  if (fbData.stringData() == "save") {
+    Serial.println("[FB] Applying calibration & Dry Run config from App...");
+    if (Firebase.getJSON(fbData, deviceBasePath + "/config")) {
+      FirebaseJson& cfgJson = fbData.jsonObject();
+      applyConfigFromJson(cfgJson, "");
+      fbData.clear();
+      Firebase.setString(fbData, deviceBasePath + "/config/update", "saved");
+      queueCloudLog("Calibration & Dry Run settings synced to Hub EEPROM");
+    } else {
+      handleFirebaseFailure("fetchConfig");
     }
   }
+}
 
-  // 12. Weekly Scheduler Sync handshake (schedules/update == "save")
-  if (json.get(res, "schedules/update") && res.success && res.to<String>() == "save") {
+void pollLeafSchedulesUpdate() {
+  if (!Firebase.getString(fbData, deviceBasePath + "/schedules/update")) {
+    if (!isFirebasePathMissing()) handleFirebaseFailure("schedFlag");
+    return;
+  }
+  lastFirebaseError = "";
+  if (fbData.stringData() == "save") {
     Serial.println("[SCHED] Applying weekly schedules from App...");
-    for (int i = 0; i < FLOSYNC_MAX_SCHEDULES; i++) {
-      String sp = "schedules/s" + String(i) + "/";
-      if (json.get(res, sp + "enabled") && res.success) {
-        scheduleTable.slots[i].enabled = res.to<bool>() ? 1 : 0;
-        if (json.get(res, sp + "daysMask") && res.success)
-          scheduleTable.slots[i].daysMask = (uint8_t)constrain(res.to<int>(), 0, 127);
-        if (json.get(res, sp + "startHour") && res.success)
-          scheduleTable.slots[i].startHour = (uint8_t)constrain(res.to<int>(), 0, 23);
-        if (json.get(res, sp + "startMin") && res.success)
-          scheduleTable.slots[i].startMin = (uint8_t)constrain(res.to<int>(), 0, 59);
-        if (json.get(res, sp + "stopMode") && res.success)
-          scheduleTable.slots[i].stopMode = (res.to<String>() == "TIME") ? SCHED_STOP_TIME : SCHED_STOP_SENSOR;
-        if (json.get(res, sp + "endHour") && res.success)
-          scheduleTable.slots[i].endHour = (uint8_t)constrain(res.to<int>(), 0, 23);
-        if (json.get(res, sp + "endMin") && res.success)
-          scheduleTable.slots[i].endMin = (uint8_t)constrain(res.to<int>(), 0, 59);
-      } else {
-        scheduleTable.slots[i].enabled = 0;
+    if (Firebase.getJSON(fbData, deviceBasePath + "/schedules")) {
+      FirebaseJson& schedJson = fbData.jsonObject();
+      FirebaseJsonData res;
+      for (int i = 0; i < FLOSYNC_MAX_SCHEDULES; i++) {
+        String sp = "s" + String(i) + "/";
+        if (schedJson.get(res, sp + "enabled") && res.success) {
+          scheduleTable.slots[i].enabled = res.to<bool>() ? 1 : 0;
+          if (schedJson.get(res, sp + "daysMask") && res.success)
+            scheduleTable.slots[i].daysMask = (uint8_t)constrain(res.to<int>(), 0, 127);
+          if (schedJson.get(res, sp + "startHour") && res.success)
+            scheduleTable.slots[i].startHour = (uint8_t)constrain(res.to<int>(), 0, 23);
+          if (schedJson.get(res, sp + "startMin") && res.success)
+            scheduleTable.slots[i].startMin = (uint8_t)constrain(res.to<int>(), 0, 59);
+          if (schedJson.get(res, sp + "stopMode") && res.success)
+            scheduleTable.slots[i].stopMode = (res.to<String>() == "TIME") ? SCHED_STOP_TIME : SCHED_STOP_SENSOR;
+          if (schedJson.get(res, sp + "endHour") && res.success)
+            scheduleTable.slots[i].endHour = (uint8_t)constrain(res.to<int>(), 0, 23);
+          if (schedJson.get(res, sp + "endMin") && res.success)
+            scheduleTable.slots[i].endMin = (uint8_t)constrain(res.to<int>(), 0, 59);
+        } else {
+          scheduleTable.slots[i].enabled = 0;
+        }
       }
+      fbData.clear();
+      saveSchedulesEEPROM();
+      Firebase.setString(fbData, deviceBasePath + "/schedules/update", "saved");
+      queueCloudLog("Weekly schedules saved to Hub EEPROM");
+    } else {
+      handleFirebaseFailure("fetchSchedules");
     }
-    saveSchedulesEEPROM();
-    Firebase.setString(fbData, deviceBasePath + "/schedules/update", "saved");
-    queueCloudLog("Weekly schedules saved to Hub EEPROM");
+  }
+}
+
+void pollLeafWifiRefresh() {
+  if (remoteWifiScanState != RSCAN_IDLE) return;
+  if (!Firebase.getString(fbData, deviceBasePath + "/refresh")) {
+    if (!isFirebasePathMissing()) handleFirebaseFailure("refresh");
+    return;
+  }
+  lastFirebaseError = "";
+  if (fbData.stringData() == "Refreshing") {
+    Firebase.setString(fbData, deviceBasePath + "/refresh", "Scanning");
+    WiFi.scanDelete();
+    int res = WiFi.scanNetworks(true, false); // 100% non-blocking async scan
+    remoteWifiScanState = (res == WIFI_SCAN_RUNNING) ? RSCAN_SCANNING : RSCAN_SET_IDLE;
+  }
+}
+
+bool stepRemoteWifiScan() {
+  if (remoteWifiScanState == RSCAN_IDLE) return false;
+  if (remoteWifiScanState == RSCAN_SCANNING) {
+    int n = WiFi.scanComplete();
+    if (n == WIFI_SCAN_RUNNING) return false; // Still scanning in background (0ms block)
+    remoteWifiScanState = (n >= 0) ? RSCAN_UPLOAD_NET : RSCAN_SET_IDLE;
+    return false;
+  }
+  if (remoteWifiScanState == RSCAN_UPLOAD_NET) {
+    int n = min((int)WiFi.scanComplete(), 15);
+    FirebaseJson netJson;
+    for (int i = 0; i < n; i++) netJson.set(String(i), WiFi.SSID(i));
+    WiFi.scanDelete();
+    if (!Firebase.setJSON(fbData, deviceBasePath + "/Network", netJson)) {
+      handleFirebaseFailure("uploadNet");
+    }
+    fbData.clear();
+    remoteWifiScanState = RSCAN_SET_IDLE;
+    return true;
+  }
+  if (remoteWifiScanState == RSCAN_SET_IDLE) {
+    if (!Firebase.setString(fbData, deviceBasePath + "/refresh", "Idle")) {
+      handleFirebaseFailure("refreshIdle");
+    }
+    remoteWifiScanState = RSCAN_IDLE;
+    return true;
+  }
+  return false;
+}
+
+void pollLeafWifiCredentials() {
+  if (!Firebase.getJSON(fbData, deviceBasePath + "/WiFi")) {
+    if (!isFirebasePathMissing()) handleFirebaseFailure("wifiCfg");
+    return;
+  }
+  lastFirebaseError = "";
+  FirebaseJson& wJson = fbData.jsonObject();
+  FirebaseJsonData wres;
+  String cloudSsid = (wJson.get(wres, "ssid") && wres.success) ? wres.to<String>() : "";
+  String cloudPass = (wJson.get(wres, "password") && wres.success) ? wres.to<String>() : "";
+  bool cloudForceUpdate = (wJson.get(wres, "update") && wres.success) ? wres.to<bool>() : false;
+  fbData.clear();
+
+  if (cloudSsid.length() > 0 && (cloudSsid != String(deviceData.wifi.staSsid) || cloudForceUpdate)) {
+    if (cloudForceUpdate) {
+      Firebase.setBool(fbData, deviceBasePath + "/WiFi/update", false);
+    }
+    cloudSsid.toCharArray(deviceData.wifi.staSsid, sizeof(deviceData.wifi.staSsid));
+    cloudPass.toCharArray(deviceData.wifi.staPassword, sizeof(deviceData.wifi.staPassword));
+    saveEEPROM();
+    pendingWifiConnect = true;
+    pendingWifiConnectAtMs = millis() + 250;
+  }
+}
+
+void pollLeafOtaTrigger() {
+  if (!Firebase.getBool(fbData, deviceBasePath + "/ota/trigger")) {
+    if (!isFirebasePathMissing()) handleFirebaseFailure("otaTrig");
+    return;
+  }
+  lastFirebaseError = "";
+  if (fbData.boolData()) {
+    String otaUrl = "";
+    if (Firebase.getString(fbData, deviceBasePath + "/ota/url")) {
+      otaUrl = fbData.stringData();
+    }
+    performHttpOtaUpdate(otaUrl);
+  }
+}
+
+void pollLeafOtaEnabled() {
+  if (!Firebase.getBool(fbData, deviceBasePath + "/otaEnabled")) {
+    if (!isFirebasePathMissing()) handleFirebaseFailure("otaEn");
+    return;
+  }
+  lastFirebaseError = "";
+  setOtaState(fbData.boolData());
+}
+
+void pollLeafReset() {
+  if (!Firebase.getString(fbData, deviceBasePath + "/reset")) {
+    if (!isFirebasePathMissing()) handleFirebaseFailure("reset");
+    return;
+  }
+  lastFirebaseError = "";
+  if (fbData.stringData() == "True") {
+    Firebase.setString(fbData, deviceBasePath + "/reset", "False");
+    saveEEPROM();
+    pendingReboot = true;
+    pendingRebootAtMs = millis() + 300;
+  }
+}
+
+void verifyDeviceStillClaimed() {
+  lastOwnerVerifyTime = millis();
+  if (Firebase.get(fbData, deviceBasePath + "/ownerUid")) {
+    lastFirebaseError = "";
+    if (fbData.dataType() != "string" || fbData.stringData().length() == 0) {
+      Serial.println("[CLAIM] Owner cleared -> returning to Local-Only mode.");
+      deviceClaimed = false;
+      claimStatusChecked = false;
+      unclaimedRegistered = false;
+      firebaseBootSynced = false;
+      fbBootSyncStep = 0;
+      hasPushedInitialTelemetry = false;
+    }
+  } else if (isFirebasePathMissing()) {
+    Serial.println("[CLAIM] Device removed from /devices -> returning to Local-Only mode.");
+    deviceClaimed = false;
+    claimStatusChecked = false;
+    unclaimedRegistered = false;
+    firebaseBootSynced = false;
+    fbBootSyncStep = 0;
+    hasPushedInitialTelemetry = false;
+    lastFirebaseError = "";
+  } else {
+    handleFirebaseFailure("verifyOwner");
+  }
+}
+
+void runNextBackgroundLeafPoll() {
+  uint8_t slot = fbBgPollStep;
+  fbBgPollStep = (fbBgPollStep + 1) % 9;
+  switch (slot) {
+    case 0: pollLeafTimerCommand();    break;
+    case 1: pollLeafClearFault();      break;
+    case 2: pollLeafConfigUpdate();    break;
+    case 3: pollLeafSchedulesUpdate(); break;
+    case 4: pollLeafWifiRefresh();     break;
+    case 5: pollLeafWifiCredentials(); break;
+    case 6: pollLeafOtaTrigger();      break;
+    case 7: pollLeafReset();           break;
+    case 8: pollLeafOtaEnabled();      break;
   }
 }
 
 void updateFirebase() {
-  // Never block an active 500ms relay pulse with HTTPS network I/O!
-  if (startPulseActive || stopPulseActive) return;
+  // Yield 100% of CPU immediately during active relay pulse OR whenever user is pressing/releasing physical button!
+  if (startPulseActive || stopPulseActive || isrButtonPressed || isrHasReleaseEvent) return;
   if (!firebaseInitialized || !fbDataPtr || WiFi.status() != WL_CONNECTED || !Firebase.ready()) return;
   if (millis() < fbBackoffUntilMs) return;
 
+  // Priority 0: Push urgent local state changes IMMEDIATELY (0ms cooperative wait!) so App sees button presses in ~150ms
+  if (deviceClaimed && firebaseBootSynced) {
+    if (localConfigDirty) {
+      pushLocalConfigToFirebase();
+      lastFbPollTickTime = millis();
+      return;
+    }
+    if (telemetryDirty) {
+      if (pushTelemetryToFirebase()) {
+        lastFbPollTickTime = millis();
+        return;
+      }
+    }
+  }
+
+  // Enforce a guaranteed local-CPU breathing gap AFTER the previous Firebase op finished
+  // so loop() runs thousands of iterations for button, sensor, relays, LED & WebServer between every HTTPS op!
+  if (millis() - lastFbPollTickTime < FB_COOP_GAP_MS) return;
+
+  // STRICT 1-OP-PER-TICK RULE: Execute at most ONE tiny Firebase op per loop() pass
   if (!deviceClaimed) {
-    checkDeviceClaimStatus();
-    pollUnclaimedPing();
+    if (checkDeviceClaimStatus()) { lastFbPollTickTime = millis(); return; }
+    if (!unclaimedRegistered) { registerUnclaimedDeviceOnce(); lastFbPollTickTime = millis(); return; }
+    if (pollUnclaimedPing()) { lastFbPollTickTime = millis(); return; }
     return;
   }
 
-  syncClaimedDeviceOnConnect();
-  pushLocalConfigToFirebase();
-  // Push local changes BEFORE polling cloud so local button/WebUI actions aren't reverted!
-  pushTelemetryToFirebase();
-  flushPendingCloudLog();
-  pollFastMotorCommand();
-  pollCommandsFromFirebase();
+  // 1. Non-blocking 4-step boot sync (1 op/tick)
+  if (!firebaseBootSynced) {
+    stepClaimedBootSync();
+    lastFbPollTickTime = millis();
+    return;
+  }
+
+  // 2. Periodic delta telemetry, async Wi-Fi scan upload, & single-PATCH cloud log
+  if (pushTelemetryToFirebase()) { lastFbPollTickTime = millis(); return; }
+  if (stepRemoteWifiScan()) { lastFbPollTickTime = millis(); return; }
+  if (flushPendingCloudLog()) { lastFbPollTickTime = millis(); return; }
+
+  // 3. Periodic claim verification (every 15s, 1 tiny op)
+  if (millis() - lastOwnerVerifyTime >= FB_OWNER_VERIFY_INTERVAL_MS) {
+    verifyDeviceStillClaimed();
+    lastFbPollTickTime = millis();
+    return;
+  }
+
+  // 4. Priority 1: Near-real-time tiny-leaf polling ring (1 tiny 5-70B GET per tick)
+  uint8_t step = fbPollStep;
+  fbPollStep = (fbPollStep + 1) % 8;
+  switch (step) {
+    case 0: pollLeafMotState();       break; // ~0.7-0.8s motor response
+    case 1: pollLeafConnectionTest(); break; // ~0.7-0.8s PING -> PONG response
+    case 2: pollLeafMode();           break; // ~1.5s Auto/Manual response
+    case 3: runNextBackgroundLeafPoll(); break;
+    case 4: pollLeafMotState();       break;
+    case 5: pollLeafConnectionTest(); break;
+    case 6: runNextBackgroundLeafPoll(); break;
+    case 7: runNextBackgroundLeafPoll(); break;
+  }
+  // Stamp AFTER completion so the next op always leaves a full FB_COOP_GAP_MS breathing window!
+  lastFbPollTickTime = millis();
 }
 
 // ==========================================================
@@ -2252,6 +2612,7 @@ void setupWebServer() {
       ",\"dist\":" + String(filteredDistance, 1) +
       ",\"cap\":" + String(deviceData.user.tankCapacityLiters) +
       ",\"mode\":\"" + String(currentMode == MODE_AUTO ? "AUTO" : "MANUAL") +
+      "\",\"motorType\":\"" + String(getMotorTypeString()) +
       "\",\"pump\":" + String(pumpRunning ? "true" : "false") +
       ",\"sensor\":\"" + sStatus +
       "\",\"fault\":" + String(faultActive ? "true" : "false") +
@@ -2275,7 +2636,8 @@ void setupWebServer() {
       ",\"dre\":" + String(deviceData.user.dryRunEnabled ? "true" : "false") +
       ",\"drt\":" + String(deviceData.user.dryRunTimeoutSec) +
       ",\"drr\":" + String(deviceData.user.dryRunMinRisePct) +
-      ",\"drc\":" + String(deviceData.user.dryRunRetryCooldownSec) + "}";
+      ",\"drc\":" + String(deviceData.user.dryRunRetryCooldownSec) +
+      ",\"mt\":\"" + String(getMotorTypeString()) + "\"}";
     server.send(200, "application/json", json);
   });
 
@@ -2284,7 +2646,17 @@ void setupWebServer() {
       WiFi.scanDelete();
       staScanInProgress = false;
     }
-    int n = min((int)WiFi.scanNetworks(), 15);
+    WiFi.scanDelete();
+    int res = WiFi.scanNetworks(true, false); // Async scan while keeping relays, button & LED alive
+    unsigned long scanStart = millis();
+    while (res == WIFI_SCAN_RUNNING && (millis() - scanStart) < 5000UL) {
+      updateRelayPulses();
+      updateButton();
+      updateStatusLED();
+      yield();
+      res = WiFi.scanComplete();
+    }
+    int n = (res > 0) ? min(res, 15) : 0;
     bool details = (server.arg("details") == "1");
     String arr = "[";
     bool first = true;
@@ -2385,8 +2757,8 @@ void setupWebServer() {
     }
     server.send(200, "text/plain", "Rebooting Hub...");
     saveEEPROM();
-    delay(300);
-    ESP.restart();
+    pendingReboot = true;
+    pendingRebootAtMs = millis() + 300;
   });
 
   server.begin();
@@ -2401,7 +2773,6 @@ void setup() {
   Serial.begin(115200);
   delay(200);
   Serial.println("\n=== FloSync Hub " FIRMWARE_VERSION " ===");
-  Serial.println("[CFG] Motor Unit    : " + String(MOTOR_TYPE_SUBMERSIBLE ? "SUBMERSIBLE (Dual-Relay Pulse)" : "NORMAL MOTOR (IN1 Direct Latch)"));
   Serial.println("[CFG] Relay Logic   : " + String(RELAY_ACTIVE_LOW ? "ACTIVE-LOW (Idle=HIGH, Active=LOW)" : "ACTIVE-HIGH (Idle=LOW, Active=HIGH)"));
 
   // Pre-load relay outputs to OFF BEFORE pinMode(..., OUTPUT) to prevent Active-LOW boot chatter
@@ -2421,34 +2792,46 @@ void setup() {
 
   setLED(true, true, true); // Brief White boot indicator
 
-  stableButtonState = digitalRead(PIN_BUTTON);
-  lastButtonReading = stableButtonState;
-
   loadEEPROM();
+  Serial.println("[CFG] Motor Unit    : " + String(isSubmersibleMotor() ? "SUBMERSIBLE (Dual-Relay Pulse)" : "NORMAL MOTOR (IN1 Direct Latch)"));
 
   if (deviceData.runtime.lastPumpRunning) {
-#if MOTOR_TYPE_SUBMERSIBLE
-    Serial.println("[SAFETY] Power restored after active run -> safe STOP pulse.");
-    digitalWrite(PIN_STOP_RELAY, RELAY_ON);
-    delay(RELAY_PULSE_MS);
-    digitalWrite(PIN_STOP_RELAY, RELAY_OFF);
-#else
-    Serial.println("[SAFETY] Power restored after active run -> keeping IN1 relay OFF.");
-    digitalWrite(PIN_START_RELAY, RELAY_OFF);
-    digitalWrite(PIN_STOP_RELAY, RELAY_OFF);
-#endif
+    if (isSubmersibleMotor()) {
+      Serial.println("[SAFETY] Power restored after active run -> safe STOP pulse.");
+      digitalWrite(PIN_STOP_RELAY, RELAY_ON);
+      delay(RELAY_PULSE_MS);
+      digitalWrite(PIN_STOP_RELAY, RELAY_OFF);
+    } else {
+      Serial.println("[SAFETY] Power restored after active run -> keeping IN1 relay OFF.");
+      digitalWrite(PIN_START_RELAY, RELAY_OFF);
+      digitalWrite(PIN_STOP_RELAY, RELAY_OFF);
+    }
     deviceData.runtime.lastPumpRunning = false;
     saveEEPROM();
   }
 
-  // Execute pending HTTPS OTA BEFORE initializing WebServer, ArduinoOTA, or Firebase (~45KB clean heap!)
+  // Execute pending HTTPS OTA BEFORE initializing WebServer, ArduinoOTA, interrupts, or Firebase (~45KB clean heap!)
   runPendingCleanBootOta();
 
-  connectHomeWiFi(true);
+  // Attach hardware GPIO interrupt on D7 so button presses are captured in microseconds even mid-HTTPS!
+  isrButtonPressed = (digitalRead(PIN_BUTTON) == LOW);
+  isrButtonDownMs = millis();
+  isrLastEdgeMs = millis();
+  attachInterrupt(digitalPinToInterrupt(PIN_BUTTON), onButtonEdgeISR, CHANGE);
+
+  // Start 20ms cooperative Ticker so relays & LEDs stay buttery smooth concurrently with Wi-Fi/Firebase
+  realtimeTicker.attach_ms(20, onRealtimeTicker);
+
+  // Non-blocking Wi-Fi join so push button, sensor, relays, LEDs & Web UI work immediately at boot!
+  connectHomeWiFi(false);
   setupWebServer();
 }
 
 void loop() {
+  if (pendingReboot && (long)(millis() - pendingRebootAtMs) >= 0) {
+    pendingReboot = false;
+    ESP.restart();
+  }
   updateRelayPulses();
   updateButton();
   updateStatusLED();
