@@ -3,6 +3,7 @@ package com.flosync.smarthome.ui.users
 /**
  * Represents a single sub-user managed by an admin.
  */
+@androidx.annotation.Keep
 data class SubUser(
     val uid: String = "",
     val fullName: String = "",

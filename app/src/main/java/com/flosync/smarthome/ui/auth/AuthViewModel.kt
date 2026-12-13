@@ -187,6 +187,7 @@ class AuthViewModel : ViewModel() {
     }
 }
 
+@androidx.annotation.Keep
 data class UserData(
     val uid: String = "",
     val fullName: String = "",

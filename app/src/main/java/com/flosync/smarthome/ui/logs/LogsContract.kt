@@ -1,5 +1,6 @@
 package com.flosync.smarthome.ui.logs
 
+@androidx.annotation.Keep
 data class LogEntry(
     val timestamp: String = "",
     val message: String = ""
