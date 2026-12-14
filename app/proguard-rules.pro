@@ -10,6 +10,15 @@
 # Required by Firebase Realtime Database & Kotlin generic type introspection
 -keepattributes Signature,InnerClasses,EnclosingMethod,*Annotation*
 
+# R8 Full Mode strips generic Signature attributes unless subclasses match a -keep rule.
+# Firebase RTDB DataSnapshot.getValue<T>() creates anonymous subclasses of GenericTypeIndicator<T>;
+# preserving their direct inheritance and Signature prevents:
+# "DatabaseException: Not a direct subclass of GenericTypeIndicator".
+-keep,allowobfuscation class com.google.firebase.database.GenericTypeIndicator
+-keep,allowobfuscation class * extends com.google.firebase.database.GenericTypeIndicator {
+    <init>();
+}
+
 # Keep classes explicitly annotated with @androidx.annotation.Keep
 -keep @androidx.annotation.Keep class * {
     *;
